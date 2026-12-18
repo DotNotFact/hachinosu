@@ -1,0 +1,15 @@
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa
+id_ecdsa
+id_ed25519
+.venv/
+__pycache__/
+node_modules/
+scratch/
+local/
+*.log

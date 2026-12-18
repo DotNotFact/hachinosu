@@ -1,0 +1,26 @@
+{
+  "frontend": {
+    "reviewed": "2026-12-18",
+    "days": 90
+  },
+  "motion": {
+    "reviewed": "2026-12-18",
+    "days": 90
+  },
+  "backend": {
+    "reviewed": "2026-12-18",
+    "days": 90
+  },
+  "devops": {
+    "reviewed": "2026-12-18",
+    "days": 90
+  },
+  "ai": {
+    "reviewed": "2026-12-18",
+    "days": 30
+  },
+  "performance": {
+    "reviewed": "2026-12-18",
+    "days": 90
+  }
+}

@@ -1,0 +1,54 @@
+# Архитектура: всё временное - папками (scratch\), а не россыпью файлов
+scratch/
+__pycache__/
+
+# Private inputs, workspaces, model output and per-machine configuration.
+/projects/
+/state/
+/inbox/
+/archive/
+/references/
+/reading/
+/local/
+/evals/**/results/
+/evals/**/STATS.md
+/.codex/
+/.orca/
+/.opencode/
+/opencode.json*
+/.vscode/
+/.idea/
+/.venv/
+node_modules/
+*.bundle
+/*.zip
+*.sqlite*
+*.db
+*.jsonl
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets.*
+*.local.*
+DISK-RULES.md
+
+# Junction-каталоги скиллов: пересоздаются scripts\skills-link.ps1
+.claude/skills/
+.agents/skills/
+
+# Генерируемые (verify.ps1 пересобирает во временный файл и сверяет; в git не хранятся)
+index.html
+reading/*.html
+
+# Мусор внешних инструментов (не наш; свой мусор - в scratch\)
+*.tmp
+*.bak
+*~
+*.log

@@ -1,0 +1,81 @@
+"""trace-check.py - валидация следов выполнения (JSONL) по схеме wiki\\observability.md.
+
+Строка = раунд. Проверяются обязательные поля, типы и закрытые значения.
+Использование: python tools\\trace-check.py [файл.jsonl ...]
+По умолчанию - все state\\traces\\*.jsonl (нет файлов - код 0).
+"""
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TRACES = ROOT / "state" / "traces"
+
+REQUIRED = {
+    "ts": str,
+    "session": str,
+    "task": str,
+    "round": int,
+    "model": str,
+    "tokens_in": int,
+    "tokens_out": int,
+    "gate": str,
+    "outcome": str,
+}
+GATES = {"ok", "fail", "skip"}
+OUTCOMES = {"continue", "done", "blocked", "budget"}
+OPTIONAL_LISTS = {"skills_loaded", "skills_expected"}
+
+
+def check_file(path):
+    errors = []
+    for no, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{path}:{no}: не JSON ({exc.msg})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"{path}:{no}: не объект")
+            continue
+        for key, typ in REQUIRED.items():
+            if key not in rec:
+                errors.append(f"{path}:{no}: нет поля {key}")
+            elif typ is int and (type(rec[key]) is not int or rec[key] < 0):
+                errors.append(f"{path}:{no}: {key} должен быть int >= 0")
+            elif typ is str and not isinstance(rec[key], str):
+                errors.append(f"{path}:{no}: {key} должен быть строкой")
+        for field in ("owner_returns", "spec_answers"):
+            if field in rec and (type(rec[field]) is not int or rec[field] < 0):
+                errors.append(f"{path}:{no}: invalid counter {field}")
+        if "gate" in rec and (not isinstance(rec["gate"], str) or rec["gate"] not in GATES):
+            errors.append(f"{path}:{no}: gate={rec['gate']!r} не из {sorted(GATES)}")
+        if "outcome" in rec and (not isinstance(rec["outcome"], str) or rec["outcome"] not in OUTCOMES):
+            errors.append(f"{path}:{no}: outcome={rec['outcome']!r} не из {sorted(OUTCOMES)}")
+        for key in OPTIONAL_LISTS:
+            if key in rec and not (isinstance(rec[key], list) and all(isinstance(x, str) for x in rec[key])):
+                errors.append(f"{path}:{no}: {key} должен быть списком строк")
+    return errors
+
+
+def main(argv):
+    files = [Path(a) for a in argv[1:]]
+    if not files:
+        files = sorted(TRACES.glob("*.jsonl")) if TRACES.exists() else []
+    errors = []
+    for path in files:
+        if not path.exists():
+            errors.append(f"{path}: файла нет")
+            continue
+        errors += check_file(path)
+    for message in errors:
+        print("FAIL: " + message)
+    print(f"trace-check: файлов {len(files)}, ошибок {len(errors)}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

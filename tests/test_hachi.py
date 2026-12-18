@@ -1,0 +1,37 @@
+"""Public interface and privacy regression checks."""
+import json
+from pathlib import Path
+import re
+import runpy
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+summary = runpy.run_path(str(ROOT / "tools/feedback.py"))["summarize"]
+
+
+class HachiTests(unittest.TestCase):
+    def test_command_reference_covers_help(self):
+        src = (ROOT / "tools/hachi.ps1").read_text(encoding="utf-8")
+        guide = (ROOT / "GUIDE.html").read_text(encoding="utf-8")
+        names = set(re.findall(r"^  hachi (\w+)", src, re.M))
+        self.assertIn("feedback", names)
+        self.assertIn("domain", names)
+        for name in names | {"help", "export"}:
+            self.assertIn("hachi " + name, guide)
+        for folder in (ROOT, ROOT / "templates/starter"):
+            self.assertFalse(list((folder / ".github/workflows").glob("*.y*ml")))
+
+    def test_summary_never_prints_untrusted_fields(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work).resolve()
+            self.assertEqual(summary(folder)["records"], 0)
+            row = dict(ts="now", session="abc", task="private", model="private", round=1,
+                       tokens_in=1, tokens_out=2, gate="skip", outcome="done", usage_known=False)
+            path = folder / "test.jsonl"
+            path.write_text(json.dumps(row), encoding="utf-8")
+            self.assertEqual(summary(folder), dict(schema=1, records=1, usage_unknown=1,
+                             gates=dict(ok=0, skip=1, fail=0)))
+            path.write_text('{"gate":"private"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                summary(folder)

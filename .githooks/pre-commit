@@ -1,0 +1,6 @@
+#!/bin/sh
+# pre-commit: гейт домашнего репозитория (hooks/verify.ps1).
+# FAIL, а не SKIP: нет python или расхождения карт/счётчиков — коммит запрещён.
+# Активация в клоне: git config core.hooksPath .githooks && git update-index --chmod=+x .githooks/pre-commit
+ROOT=$(git rev-parse --show-toplevel)
+pwsh -NoProfile -File "$ROOT/hooks/verify.ps1" || exit 1

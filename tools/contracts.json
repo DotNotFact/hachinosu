@@ -1,0 +1,68 @@
+[
+  {
+    "path": "tools/routing.py",
+    "function": "norm",
+    "goal": "Convert both U+2011 (non-breaking hyphen) and U+2013 (en dash) to an ASCII hyphen before tokenizing. Keep regex unchanged.",
+    "examples": [
+      [
+        "PROOF‑OF‑WORK",
+        "proof-of-work"
+      ],
+      [
+        "CHECK–PATH",
+        "check-path"
+      ],
+      [
+        "Привет!",
+        "привет"
+      ]
+    ],
+    "holdout": [
+      [
+        " A‑B–C! ",
+        "a-b-c"
+      ],
+      [
+        "Проверь–Файл",
+        "проверь-файл"
+      ],
+      [
+        "a.b",
+        "a b"
+      ],
+      [
+        "",
+        ""
+      ]
+    ]
+  },
+  {
+    "path": "tools/skill_text.py",
+    "function": "normalize",
+    "goal": "Collapse runs of Unicode whitespace into one ASCII space including newlines and tabs. Preserve letter case. Use ' '.join(s.split()).",
+    "examples": [
+      [
+        " Test\t   me ",
+        "Test me"
+      ],
+      [
+        "one\ntwo",
+        "one two"
+      ]
+    ],
+    "holdout": [
+      [
+        "Не   использовать",
+        "Не использовать"
+      ],
+      [
+        "\r\nABC  XYZ",
+        "ABC XYZ"
+      ],
+      [
+        "",
+        ""
+      ]
+    ]
+  }
+]
