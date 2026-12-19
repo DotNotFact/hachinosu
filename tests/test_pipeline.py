@@ -94,6 +94,45 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.rollback()
 
+    def test_stop_between_rounds_preserves_rollback(self):
+        requests = []
+        def answer(conn, prompt):
+            requests.append(prompt)
+            return ('YES' if "Независимо" in prompt else '["ревью"]', (10, 5))
+        original = p.Supervisor.run
+        stops = []
+        def boundary(supervisor, *args):
+            result = original(supervisor, *args)
+            stops.append(p.stop())
+            return result
+        with patch.object(p, "request", answer), patch.object(p.Supervisor, "run", boundary):
+            p.run(2, quiet=True)
+        self.assertEqual(stops, ["stopping"])
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(p.stop(), "accepted")
+        p.rollback()
+        self.assertEqual(p.routes(), {})
+
+    def test_invalid_run_arguments_cannot_start_model(self):
+        with patch.object(p, "run") as worker:
+            for args in (["run", "1", "extra"], ["auto", "2"], ["develop", "preview"]):
+                with self.assertRaises(ValueError):
+                    p.main(args)
+            worker.assert_not_called()
+
+    def test_idle_controller_stops_without_another_request(self):
+        def answer(conn, prompt):
+            return ('YES' if "Независимо" in prompt else '["ревью"]', (10, 5))
+        def idle(_):
+            self.assertEqual(p.get(p.STATUS)["state"], "waiting")
+            self.assertEqual(p.stop(), "stopping")
+        with patch.object(p, "request", answer), patch.object(p.time, "sleep", idle):
+            self.assertEqual(p.run(1, continuous=True, quiet=True), 0)
+        self.assertEqual(p.get(p.STATUS)["state"], "stopped")
+        self.assertEqual(p.get(p.BASE / "batch.json"), {})
+        p.rollback()
+        self.assertEqual(p.routes(), {})
+
     def test_duplicate_accounting_is_rejected(self):
         supervisor = p.Supervisor(1, "review", "tmp")
         supervisor.pending["call"] = 20

@@ -293,16 +293,32 @@ class Supervisor:
         return self.data
 
 
+@contextmanager
+def batch_session():
+    # Caller holds singleton. Keep cancellation live between terminal snapshots
+    # without changing the last accepted version needed by rollback.
+    session = uuid.uuid4().hex[:12]
+    marker = BASE / "batch.json"
+    put(marker, {"session": session})
+    try:
+        yield session
+    finally:
+        put(marker, {})
+
+
 def stop():
+    batch = get(BASE / "batch.json")
     d = get(STATUS)
-    if d.get("state") in ACTIVE:
-        put(CONTROL, {"session": d["session"]})
+    session = batch.get("session") or (d["session"] if d.get("state") in ACTIVE else None)
+    if session:
+        put(CONTROL, {"session": session})
         return "stopping"
     return d.get("state", "idle")
 
 
 def recover():
     with singleton():
+        put(BASE / "batch.json", {})
         d = get(STATUS)
         if d.get("state") in ACTIVE:
             if d.get("state") == "checking":
@@ -323,11 +339,12 @@ def enqueue(path, start, end, goal):
 
 
 def run(count, continuous=False, quiet=False):
-    with singleton():
+    if type(count) is not int or not 1 <= count <= 10:
+        raise ValueError("expected 1..10")
+    with singleton(), batch_session() as session:
         previous = get(STATUS)
         if previous.get("state") in ACTIVE:
             raise ValueError("interrupted run, reconcile first")
-        session = uuid.uuid4().hex[:12]
         n = previous.get("round", 0)
         left = count
         stale = 0
@@ -376,12 +393,11 @@ def change_path(d):
 
 
 def develop(quiet=False):
-    with singleton():
+    with singleton(), batch_session() as session:
         state = get(STATUS)
         if state.get("state") in ACTIVE or get(JOB):
             raise ValueError("active task or draft queue")
         number = state.get("round", 0)
-        session = uuid.uuid4().hex[:12]
         specs = json.loads((ROOT / "tools/contracts.json").read_text(encoding="utf-8"))
         custom = get(BASE / "contracts.json").get("tasks", [])
         if not isinstance(custom, list):
@@ -425,7 +441,8 @@ def rollback():
             autoapply.revert(ROOT, change_path(d), get, put)
             put(STATUS, {**d, "state": "rolled_back"})
             return
-        if d.get("state") != "accepted":
+        stopped_after_accept = d.get("state") == "stopped" and d.get("last") == "accepted"
+        if d.get("state") != "accepted" and not stopped_after_accept:
             raise ValueError("last round was not applied")
         key = d["session"] + "-" + str(d["round"])
         if not key.replace("-", "").isalnum():
@@ -452,6 +469,8 @@ def swarm(goal, quiet=False):
 
 def main(args):
     op = args[0] if args else "panel"
+    if len(args) > 1 and op not in {"queue", "route", "swarm", "run"}:
+        raise ValueError("unexpected pipeline arguments")
     if op == "status":
         print(json.dumps(get(STATUS), ensure_ascii=False))
     elif op == "develop":
@@ -473,7 +492,7 @@ def main(args):
     elif op == "route" and len(args) == 2:
         rules = routes()
         print(json.dumps([k for k in TASKS if matches(k, args[1], rules.get(k, []))]))
-    elif op == "run":
+    elif op == "run" and len(args) <= 2:
         n = int(args[1]) if len(args) == 2 else 1
         if not 1 <= n <= 10:
             raise ValueError("expected 1..10")
