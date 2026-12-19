@@ -6,7 +6,7 @@ param(
     [Parameter(Position = 2,ValueFromRemainingArguments)][string[]]$Extra
 )
 $ErrorActionPreference = 'Stop'
-if ($Extra -and $Command -notin 'pipeline','domain') { throw 'Unexpected arguments' }
+if ($Extra -and $Command -notin 'pipeline','domain','new','init') { throw 'Unexpected arguments' }
 $root = Split-Path $PSScriptRoot -Parent
 $env:PYTHONUTF8 = '1'
 
@@ -42,7 +42,7 @@ switch ($Command.ToLower()) {
     { $_ -in 'new','plan','freshness' } {
         $options = @($Command.ToLower())
         if ($Target) { $options += $Target }
-        & (Get-Python) -B -X utf8 "$root/tools/workspace.py" @options
+        & (Get-Python) -B -X utf8 "$root/tools/workspace.py" @options @Extra
         exit $LASTEXITCODE
     }
     'domain' {
@@ -129,7 +129,7 @@ switch ($Command.ToLower()) {
     'init' {
         if (-not $Target) { throw 'использование: hachi init <папка-проекта>' }
         $dst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
-        & (Get-Python) -B "$root/tools/workspace.py" init $dst | Out-Null
+        & (Get-Python) -B "$root/tools/workspace.py" init $dst @Extra | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать проект. Проверьте путь и содержимое папки.' }
         "Проект создан: $dst"
         'Дальше: открой агента в папке проекта и прочитай AGENTS.md'
@@ -224,7 +224,7 @@ switch ($Command.ToLower()) {
     'help' {
         @'
 hachi - единый вход Hachinosu
-  hachi new my-store  создать новый проект в projects или HACHI_PROJECTS и вывести путь
+  hachi new my-store [core|full|minimal]  новый проект с 5 навыками, всеми или без них
   hachi plan "задача"  предложить карточки и проверки, без изменений
   hachi freshness  показать карточки с истёкшим сроком ревью
   hachi domain [name] [json] загрузить контракт или проверить наблюдения

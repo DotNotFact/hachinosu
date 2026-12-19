@@ -2,8 +2,10 @@
   {
     "path": "tools/routing.py",
     "function": "norm",
-    "goal": "Convert both U+2011 (non-breaking hyphen) and U+2013 (en dash) to an ASCII hyphen before tokenizing. Keep regex unchanged.",
+    "goal": "Normalize the four dash characters U+2011, U+2013, U+2014 and U+2212 to ASCII hyphens before tokenizing. Keep the regex unchanged.",
     "examples": [
+      ["Proof—of—Work", "proof-of-work"],
+      ["CHECK−PATH", "check-path"],
       [
         "PROOF‑OF‑WORK",
         "proof-of-work"
@@ -18,6 +20,7 @@
       ]
     ],
     "holdout": [
+      ["сайт—магазин−тест", "сайт-магазин-тест"],
       [
         " A‑B–C! ",
         "a-b-c"
@@ -64,5 +67,12 @@
         ""
       ]
     ]
+  },
+  {
+    "path": "tools/workspace.py",
+    "function": "normalize_task",
+    "goal": "Collapse Unicode whitespace using split and join with a single ASCII space. Preserve casefold for task routing.",
+    "examples": [["БАЗА   данных", "база данных"], ["  Рекламное\nвидео ", "рекламное видео"]],
+    "holdout": [["Откат\tверсии", "откат версии"], [" Straße \nTEST", "strasse test"], ["", ""]]
   }
 ]

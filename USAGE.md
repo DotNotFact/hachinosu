@@ -1,5 +1,11 @@
 # Local workflow
 
+## Moving a project
+
+`hachi new my-store` and `hachi init <empty-directory>` include five core skills with their evaluation cases. Append `full` for the complete skill library, roles, rules and domain cards, or `minimal` for the bare starter. Move the entire folder including `.agents` and `.hachi`. Open the project and ask the assistant to read AGENTS.md. Local skill discovery depends on the client. A client can always read the selected SKILL.md directly.
+
+Run `pwsh -NoProfile -File hooks/verify.ps1` from the new root to check the snapshot. Its version and hashes live in `.hachi/lock.json`. These detect changed files, not malicious replacements of the lock itself. There is no background sync. Keep project-specific additions separate and compare against a fresh starter before upgrading. The Hachinosu CLI and model runtimes remain separate installations.
+
 The local dashboard reports elapsed time and token coverage. A dash means unknown. A successful response without a judge gets a skipped quality gate. Worker and judge usage are included only when both report valid counters.
 
 Use `pwsh -NoProfile -File tools/hachi.ps1 help` to see the command list. Run from the kit root.

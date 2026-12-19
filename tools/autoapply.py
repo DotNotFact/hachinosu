@@ -17,7 +17,8 @@ import tempfile
 import uuid
 
 # Targets and callable operations are maintained independently of the queue.
-TARGETS = {"tools/routing.py": {"norm"}, "tools/skill_text.py": {"normalize", "boundary"}}
+TARGETS = {"tools/routing.py": {"norm"}, "tools/skill_text.py": {"normalize", "boundary"},
+           "tools/workspace.py": {"normalize_task"}}
 METHODS = {"lower", "casefold", "strip", "lstrip", "rstrip", "replace", "removeprefix",
            "removesuffix", "upper", "capitalize"}
 TOKEN_PATTERN = r"[а-яёa-z0-9-]+"

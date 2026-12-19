@@ -52,6 +52,8 @@ class PipelineTests(unittest.TestCase):
         self.file.write_text("answer = 0\n", encoding="utf-8")
 
     def test_malformed_and_generic_terms(self):
+        for separator in ("—", "−", "‑", "–"):
+            self.assertEqual(routing.norm("PROOF" + separator + "OF" + separator + "WORK"), "proof-of-work")
         for phrases in [["работу"], ["new command"], ["foo"], [1], []]:
             with self.assertRaises(ValueError):
                 routing.validate(phrases, ["работу"])

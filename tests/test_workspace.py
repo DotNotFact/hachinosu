@@ -1,5 +1,7 @@
 import datetime
+import json
 import runpy
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,12 @@ api = runpy.run_path(str(ROOT / "tools/workspace.py"))
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_pasted_multiline_requests(self):
+        plan = api["plan"]("БАЗА   данных, откат\tверсии, рекламное\nвидео")
+        self.assertIn("backend", plan["domains"])
+        self.assertIn("devops", plan["domains"])
+        self.assertIn("domains/film.md", plan["checks"])
+
     def test_explicit_init_rejects_recursive_and_preserves_existing(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp).resolve() / "template"
@@ -33,10 +41,37 @@ class WorkspaceTests(unittest.TestCase):
                     api["create"](bad, base, src)
             dest = api["create"]("sample-site", base, src)
             self.assertTrue((dest / "AGENTS.md").is_file())
+            lock = json.loads((dest / ".hachi/lock.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(lock["skills"]), api["CORE"])
+            self.assertTrue((dest / ".agents/skills/grill-me/evals.md").is_file())
             with self.assertRaises(ValueError):
                 api["create"]("sample-site", base, src)
             with self.assertRaises(ValueError):
                 api["create"]("a", Path("relative"), src)
+
+    def test_move_full_pack_and_detect_changed_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dest = api["create"]("app", root, ROOT / "templates/starter", "full")
+            copy = root / "moved app"
+            shutil.copytree(dest, copy)
+            lock = json.loads((copy / ".hachi/lock.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(lock["skills"]), 59)
+            self.assertTrue((copy / ".hachi/agents/conductor.md").is_file())
+            case = runpy.run_path(str(copy / "tests/test_starter.py"))["StarterTest"]()
+            case.test_portable_skill_pack()
+            (copy / ".agents/skills/review/SKILL.md").write_text("changed")
+            with self.assertRaises(AssertionError):
+                case.test_portable_skill_pack()
+
+    def test_minimal_and_unknown_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = ROOT / "templates/starter"
+            self.assertFalse((api["create"]("demo", root, src, "minimal") / ".agents").exists())
+            with self.assertRaises(ValueError):
+                api["create"]("bad", root, src, "unknown")
+            self.assertFalse((root / "bad").exists())
 
     def test_route_and_audit(self):
         data = api["plan"]("Сайт магазина с анимацией, API заказов и деплоем")

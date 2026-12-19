@@ -8,7 +8,7 @@ GENERIC = {"работу", "задачу", "напиши", "проверь", "п
 
 
 def norm(s):
-    return ' '.join(re.findall('[а-яёa-z0-9-]+', s.replace('‑', '-').replace('–', '-').lower()))
+    return ' '.join(re.findall('[а-яёa-z0-9-]+', s.replace('‑', '-').replace('–', '-').replace('—', '-').replace('−', '-').lower()))
 
 
 def validate(data, positive):
