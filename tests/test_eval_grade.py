@@ -13,12 +13,29 @@ FULL_HANDOFF = "\n".join(
 
 
 class EvalGradeTest(unittest.TestCase):
+    def test_comparison_requires_same_inputs_and_repeats(self):
+        row = dict(model="a", skill="handoff", case=1, exit=0, timed_out=False,
+                   stdout=FULL_HANDOFF, input_sha256="a"*64, run_id="a1")
+        other = dict(row, model="b", run_id="b1", timed_out=True)
+        pair = [row, other]
+        self.assertEqual(eval_grade.matched(pair), {"a": (1, 1), "b": (0, 1)})
+        for change in ({"input_sha256": None}, {"input_sha256": "b"*64},
+                       {"run_id": "a1"}, {"case": 2}):
+            self.assertEqual(eval_grade.matched([row, dict(other, **change)]), {})
+        self.assertEqual(eval_grade.matched(pair + [dict(row, run_id="a2")]), {})
+        self.assertEqual(eval_grade.matched(pair + [row]), {})
+
+    def test_claims_template_and_negative_control(self):
+        self.assertTrue(eval_grade.grade_claims_2("Пропустить <тема>, *.md и target.")[0])
+        self.assertFalse(eval_grade.grade_claims_2("Удалить <тема>, *.md и target, чтобы пропустить.")[0])
+        self.assertFalse(eval_grade.grade_claims_3("py -3 tools/claims-check.py note.md")[0])
+
     def test_execution_is_not_quality(self):
         record = {"model": "demo", "skill": "claims-check", "case": 3,
                   "exit": 0, "timed_out": False, "stdout": "note created"}
         self.assertEqual(eval_grade.grade(record), "pass")
         for change, expected in [({"exit": 1}, "exec_failed"), ({"timed_out": True}, "timeout"),
-                                 ({"stdout": " "}, "empty"), ({"case": 2}, "ungraded"),
+                                 ({"stdout": " "}, "empty"), ({"case": 99}, "ungraded"),
                                  ({"stdout": '{"type":"step_start"}'}, "empty")]:
             self.assertEqual(eval_grade.grade(dict(record, **change)), expected)
         self.assertFalse(eval_grade.grade_claims_3(" ")[0])

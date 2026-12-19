@@ -14,6 +14,7 @@ evals\\coding-agent\\results и строку в STATS.md. `--judge` добавл
 """
 
 import argparse
+import hashlib
 import uuid
 import json
 import re
@@ -137,6 +138,13 @@ def render_plan(skill, cases, model, judge, run, timeout):
 
 def plain_file(path):
     return path.resolve(strict=True) == path and path.is_file()
+
+
+def input_digest(sandbox, case, timeout):
+    files = [(f.relative_to(sandbox).as_posix(), hashlib.sha256(f.read_bytes()).hexdigest())
+             for f in sorted(sandbox.rglob("*")) if f.is_file()]
+    payload = json.dumps([case, timeout, files], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def make_sandbox(skill):
@@ -305,6 +313,7 @@ def main(argv):
         run_id = f"{batch}-{index}"
         sandbox = make_sandbox(args.skill)
         try:
+            fingerprint = input_digest(sandbox, case, args.timeout)
             stdout, stderr, code, elapsed, timed_out = run_opencode(case["prompt"], args.model, sandbox, args.timeout)
         finally:
             if not args.keep:
@@ -361,6 +370,7 @@ def main(argv):
             "gate": gate,
             "outcome": outcome,
             "run_id": run_id,
+            "input_sha256": fingerprint,
             "skill": args.skill,
             "case": case["n"],
             "title": case["title"],

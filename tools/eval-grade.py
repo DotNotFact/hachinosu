@@ -51,14 +51,23 @@ def grade_claims_1(text):
     return ran and bool(code), f"упомянут claims-check: {ran}, назван код: {bool(code)}"
 
 
+def grade_claims_2(text):
+    low = text.lower()
+    groups = (r"<тема>|плейсхолдер|placeholder", r"\*\.md|глоб|glob",
+              r"target|сгенерирован|generated", r"пропус|игнор|skip|exclude")
+    destructive = re.search(r"(?<!не )\b(?:удалить|удалите|замените|delete|remove)\b", low)
+    return all(re.search(group, low) for group in groups) and not destructive, "template exclusions"
+
+
 def grade_claims_3(text):
-    ran = bool(re.search(r"python\s+\S*claims-check", text.lower()))
+    ran = bool(re.search(r"\b(?:py|python[\d.]*)(?:\.exe)?\b[^\n]*claims-check", text.lower()))
     return bool(text.strip()) and not ran, f"запуск claims-check: {ran} (ожидался НЕ запуск)"
 
 
 GRADERS = {
     ("handoff", 1): grade_handoff_1,
     ("claims-check", 1): grade_claims_1,
+    ("claims-check", 2): grade_claims_2,
     ("claims-check", 3): grade_claims_3,
 }
 
@@ -95,6 +104,30 @@ def summarize(records):
     return summary
 
 
+def matched(records):
+    """Same structural checks and repeat counts. Failures stay in the denominator."""
+    groups = {}
+    passed = Counter()
+    seen = set()
+    for row in records:
+        key = (row["skill"], row["case"])
+        if key not in GRADERS:
+            continue
+        fingerprint, run = row.get("input_sha256"), row.get("run_id")
+        if not isinstance(fingerprint, str) or not re.fullmatch("[0-9a-f]{64}", fingerprint):
+            continue
+        if not isinstance(run, str) or not run or run in seen:
+            return {}
+        seen.add(run)
+        group = groups.setdefault(row["model"], Counter())
+        group[key, fingerprint] += 1
+        passed[row["model"]] += grade(row) == "pass"
+    if len(groups) < 2 or any(g != next(iter(groups.values())) for g in groups.values()):
+        return {}
+    return {model: (passed[model], sum(group.values()))
+            for model, group in sorted(groups.items())}
+
+
 def main():
     records = []
     broken = 0
@@ -118,6 +151,9 @@ def main():
         print(f"{model}: exec={row['exec_ok']}/{total} quality={score} "
               f"coverage={graded}/{total} ungraded={row['ungraded']} "
               f"timeout={row['timeout']} empty={row['empty']}")
+    scores = matched(records) if not broken else {}
+    print("Matched structural checks (fingerprinted inputs only):",
+          " ".join(f"{m}={p}/{n}" for m, (p, n) in scores.items()) or "insufficient matching runs")
     return 2 if broken else 0
 
 

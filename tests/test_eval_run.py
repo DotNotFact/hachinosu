@@ -31,6 +31,20 @@ SAMPLE = """# Evals: demo
 
 
 class EvalRunTest(unittest.TestCase):
+    def test_digest_binds_case_timeout_and_actual_skill_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            path = root / "SKILL.md"
+            path.write_bytes(b"first")
+            def digest(case=1, timeout=30):
+                return eval_run.input_digest(root, {"n": case}, timeout)
+            first = digest()
+            self.assertEqual(first, digest())
+            self.assertNotEqual(first, digest(case=2))
+            self.assertNotEqual(first, digest(timeout=31))
+            path.write_bytes(b"second")
+            self.assertNotEqual(first, digest())
+
     def test_usage_requires_real_event(self):
         measure = eval_run.measured_usage
         self.assertIsNone(measure('{"input_tokens":500,"output_tokens":10}'))
