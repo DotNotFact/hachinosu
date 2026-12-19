@@ -1,5 +1,7 @@
 # Local workflow
 
+The local dashboard reports elapsed time and token coverage. A dash means unknown. A successful response without a judge gets a skipped quality gate. Worker and judge usage are included only when both report valid counters.
+
 Use `pwsh -NoProfile -File tools/hachi.ps1 help` to see the command list. Run from the kit root.
 
 - `verify` prepares skill links and the reader, then checks links, Markdown references, the catalog and tests. The scanner is static. It cannot authorize actions.

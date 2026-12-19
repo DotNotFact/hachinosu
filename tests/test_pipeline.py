@@ -111,6 +111,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(p.get(p.STATUS)["state"], "stopped", p.get(p.STATUS))
         self.assertFalse(p.ROUTES.exists())
         self.assertEqual(len(list((p.ROOT / "state/traces").glob("*.jsonl"))), 1)
+        trace = next((p.ROOT / "state/traces").glob("*.jsonl"))
+        self.assertGreaterEqual(json.loads(trace.read_text(encoding="utf-8"))["elapsed_ms"], 0)
 
     def test_denial_and_wrong_review_block(self):
         for decision, state in [("NO", "rejected"), ("?", "blocked")]:

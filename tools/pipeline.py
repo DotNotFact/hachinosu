@@ -135,7 +135,8 @@ class Supervisor:
     def __init__(self, number, name, session):
         self.data = dict(session=session, task=name, round=number, state="running",
                          tokens_in=0, tokens_out=0, callbacks=0, model=MODEL, effort="max")
-        self.deadline = time.monotonic() + LIMIT
+        self.started = time.monotonic()
+        self.deadline = self.started + LIMIT
         self.conns = set()
         self.pending = {}
         self.events = Queue()
@@ -281,6 +282,7 @@ class Supervisor:
                       detail=str(exc)[:65] if type(exc) is ValueError else "")
         finally:
             record = {**self.data, "usage_known": not self.pending,
+                      "elapsed_ms": round(1000 * (time.monotonic() - self.started)),
                       "gate": {"accepted": "ok", "applied": "ok", "unchanged": "ok", "stopped": "skip", "draft": "skip"}.get(self.data["state"], "fail"),
                       "outcome": "done" if self.data["state"] in ("accepted", "rejected", "draft", "applied", "unchanged") else "blocked"}
             record.pop("detail", None)

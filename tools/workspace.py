@@ -46,17 +46,25 @@ def create(name, base, template):
         raise ValueError("use a short lowercase slug, e.g. my-store")
     if not base.is_absolute() or ".." in base.parts:
         raise ValueError("HACHI_PROJECTS must be an absolute directory")
-    check_path(base)
+    return initialize(base / name, template, allow_empty=False)
+
+
+def initialize(dest, template, allow_empty=True):
+    if not dest.is_absolute() or ".." in dest.parts or dest.is_relative_to(template):
+        raise ValueError("choose a destination outside the starter")
+    check_path(dest)
+    if dest.exists() and (not allow_empty or not dest.is_dir() or any(dest.iterdir())):
+        raise ValueError("choose a new or empty project folder")
     check_path(template)
     if not (template / "AGENTS.md").is_file():
         raise ValueError("starter unavailable")
     for p in template.rglob("*"):
         check_path(p)
-    dest = base / name
-    check_path(dest)
-    if dest.exists() or dest.is_relative_to(template):
-        raise ValueError("choose a new destination outside the starter")
-    shutil.copytree(template, dest)
+    def exclusive(source, target):
+        with open(source, "rb") as src, open(target, "xb") as dst:
+            shutil.copyfileobj(src, dst)
+        shutil.copymode(source, target)
+    shutil.copytree(template, dest, dirs_exist_ok=allow_empty, copy_function=exclusive)
     return dest
 
 
@@ -74,6 +82,8 @@ def audit(today):
 
 def main(args):
     match args:
+        case ["init", dest]:
+            print(initialize(Path(dest), ROOT / "templates/starter"))
         case ["new", name]:
             base = Path(os.environ.get("HACHI_PROJECTS", ROOT / "projects"))
             print(create(name, base, ROOT / "templates/starter"))

@@ -14,6 +14,28 @@ finally:
 
 
 class RoundsTest(unittest.TestCase):
+    def test_bad_receipt_is_not_success(self):
+        for raw in ("[]", "null", "42", "not-json"):
+            with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=raw)):
+                self.assertFalse(rounds.wait_for("one", 10))
+
+    def test_missing_usage_is_not_zero(self):
+        row = dict(gate="ok", outcome="done", tokens_in=0, tokens_out=0, usage_known=False)
+        self.assertEqual(dict(rounds.metrics([row]))["Измерено токенов"], "—")
+        known = dict(row, usage_known=True, elapsed_ms=1200)
+        stats = dict(rounds.metrics([row, known]))
+        self.assertEqual(stats["Измерено токенов"], 0)
+        self.assertEqual(stats["Известен расход"], "1/2")
+        self.assertEqual(stats["Медиана времени, мс"], 1200)
+
+    def test_invalid_optional_metrics(self):
+        row = dict(task="x", session="s", round=1, ts="2026-01-01", model="m",
+                   tokens_in=1, tokens_out=3, gate="ok", outcome="done")
+        path = self.root / "sample.jsonl"
+        for bad in (dict(usage_known="false"), dict(elapsed_ms=-1), dict(elapsed_ms=True)):
+            path.write_text(json.dumps({**row, **bad}))
+            self.assertTrue(rounds.check_file(path))
+
     def setUp(self):
         self.job = {"task": "demo", "requests": ["one", "two"], "seconds": 20}
         td = tempfile.TemporaryDirectory()

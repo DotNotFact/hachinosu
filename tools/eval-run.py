@@ -32,8 +32,6 @@ STATS = ROOT / "evals" / "coding-agent" / "STATS.md"
 TRACES = ROOT / "state" / "traces"
 
 CASE_RE = re.compile(r"^###\s+Кейс\s+(\d+)\s*:\s*(.+)$")
-TOKENS_IN = re.compile(r'"(?:input|prompt)_tokens"\s*:\s*(\d+)', re.I)
-TOKENS_OUT = re.compile(r'"(?:output|completion)_tokens"\s*:\s*(\d+)', re.I)
 
 
 def parse_cases(text):
@@ -74,6 +72,39 @@ def parse_cases(text):
     for case in cases:
         case["prompt"] = " ".join(case["prompt"]).strip()
     return cases
+
+
+def measured_usage(raw):
+    """Only explicit provider counters, never numbers in model text."""
+    steps = {}
+    summary = None
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "step_finish":
+            part = event.get("part")
+            if not isinstance(part, dict) or not isinstance(part.get("tokens"), dict):
+                return None
+            t = part["tokens"]
+            pair = t.get("input"), t.get("output")
+            if not all(type(v) is int and v >= 0 for v in pair):
+                return None
+            key = part.get("id")
+            if not isinstance(key, str) or not key:
+                key = len(steps)
+            if key in steps and steps[key] != pair:
+                return None
+            steps[key] = pair
+        elif isinstance(event.get("usage"), dict):
+            t = event["usage"]
+            pair = t.get("input_tokens", t.get("prompt_tokens")), t.get("output_tokens", t.get("completion_tokens"))
+            if all(type(v) is int and v >= 0 for v in pair):
+                summary = pair
+    return tuple(map(sum, zip(*steps.values()))) if steps else summary
 
 
 def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome):
@@ -286,13 +317,14 @@ def main(argv):
         exec_ok = code == 0 and not timed_out and bool(answer)
         if exec_ok:
             ok += 1
-        tokens_in = sum(int(x) for x in TOKENS_IN.findall(stdout))
-        tokens_out = sum(int(x) for x in TOKENS_OUT.findall(stdout))
+        usage = measured_usage(stdout)
+        tokens_in, tokens_out = usage or (0, 0)
+        judge_elapsed = 0
         judge, judge_raw, judge_exit = None, "", None
         judge_to = False
         if args.judge and exec_ok and case["expected"]:
             with tempfile.TemporaryDirectory(prefix="pw-judge-") as work:
-                judge_raw, _, judge_exit, _, judge_to = run_opencode(
+                judge_raw, _, judge_exit, judge_elapsed, judge_to = run_opencode(
                     judge_prompt(case, answer), args.judge, work, args.timeout
                 )
             if judge_exit == 0 and not judge_to:
@@ -310,12 +342,19 @@ def main(argv):
                         judge = candidate
                         rubric_pass += judge["verdict"] == "pass"
 
+        seconds += judge_elapsed
         complete = exec_ok and (not args.judge or judge is not None)
         passed = complete and (judge is None or judge["verdict"] == "pass")
         accepted += passed
-        gate = "ok" if passed else "fail"
+        gate = ("skip" if judge is None else "ok") if passed else "fail"
         outcome = "done" if passed else ("continue" if complete else "blocked")
         trace = trace_record(args.skill, case, args.model, tokens_in, tokens_out, gate, outcome)
+        judge_usage = measured_usage(judge_raw) if judge_exit is not None else (0, 0)
+        trace["elapsed_ms"] = round(1000 * (elapsed + judge_elapsed))
+        trace["usage_known"] = usage is not None and judge_usage is not None and not (timed_out or judge_to)
+        if judge_usage:
+            trace["tokens_in"] += judge_usage[0]
+            trace["tokens_out"] += judge_usage[1]
         with trace_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(trace, ensure_ascii=False) + "\n")
         record = {
@@ -330,6 +369,9 @@ def main(argv):
             "exit": code,
             "timed_out": timed_out,
             "seconds": elapsed,
+            "usage_known": usage is not None and not timed_out,
+            "judge_seconds": judge_elapsed,
+            "judge_usage": judge_usage if judge_exit is not None else None,
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "rubric": judge,
@@ -344,9 +386,13 @@ def main(argv):
         record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         rel_file = record_path.relative_to(ROOT).as_posix()
         append_stats(
-            stats_row(args.skill, case, args.model, run_id, exec_ok, tokens_in, tokens_out, elapsed, rel_file, judge)
+            stats_row(args.skill, case, args.model, run_id, exec_ok,
+                      trace["tokens_in"] if trace["usage_known"] else "—",
+                      trace["tokens_out"] if trace["usage_known"] else "—",
+                      elapsed + judge_elapsed, rel_file, judge)
         )
-        print(f"  кейс {case['n']}: {gate}/{outcome} · exit {code}{' (timeout)' if timed_out else ''} · {elapsed}s · tokens {tokens_in}/{tokens_out}")
+        count = f"{trace['tokens_in']}/{trace['tokens_out']}" if trace["usage_known"] else "unknown"
+        print(f"  кейс {case['n']}: {gate}/{outcome} · exit {code}{' (timeout)' if timed_out else ''} · {elapsed + judge_elapsed}s · tokens {count}")
     print(f"прогон: {ran} кейсов, прогон ok {ok}, рубрика pass {rubric_pass}, {seconds:.0f}s")
     print("приёмка правки - «не хуже и строго лучше» на одном наборе (skills\\eval-runner)")
     return 0 if accepted == ran else 1

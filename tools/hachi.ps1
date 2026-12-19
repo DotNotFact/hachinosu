@@ -128,13 +128,9 @@ switch ($Command.ToLower()) {
     }
     'init' {
         if (-not $Target) { throw 'использование: hachi init <папка-проекта>' }
-        $src = Join-Path $root 'templates\starter'
-        if (-not (Test-Path -LiteralPath $src)) { throw "шаблон не найден: $src" }
         $dst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
-        if ((Test-Path -LiteralPath $dst) -and (Get-Item -LiteralPath $dst -Force).LinkType) { throw 'Destination is a link' }
-        if ((Test-Path -LiteralPath $dst) -and (Get-ChildItem -LiteralPath $dst -Force)) { throw "папка не пуста: $dst" }
-        New-Item -ItemType Directory -Force -Path $dst | Out-Null
-        Get-ChildItem -LiteralPath $src -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force }
+        & (Get-Python) -B "$root/tools/workspace.py" init $dst | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать проект. Проверьте путь и содержимое папки.' }
         "Проект создан: $dst"
         'Дальше: открой агента в папке проекта и прочитай AGENTS.md'
     }

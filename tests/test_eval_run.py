@@ -31,6 +31,15 @@ SAMPLE = """# Evals: demo
 
 
 class EvalRunTest(unittest.TestCase):
+    def test_usage_requires_real_event(self):
+        measure = eval_run.measured_usage
+        self.assertIsNone(measure('{"input_tokens":500,"output_tokens":10}'))
+        self.assertIsNone(measure('{"usage":{"input_tokens":true,"output_tokens":2}}'))
+        self.assertEqual(measure('{"usage":{"prompt_tokens":0,"completion_tokens":0}}'), (0, 0))
+        step = '{"type":"step_finish","part":{"id":"a","tokens":{"input":7,"output":2}}}'
+        self.assertEqual(measure("\n".join([step, step, step.replace('"a"', '"b"')])), (14, 4))
+        self.assertIsNone(measure(step+'\n{"type":"step_finish"}'))
+
     def test_no_model_no_dispatch(self):
         with mock.patch.object(eval_run, "run_opencode") as runner, mock.patch("builtins.print"):
             self.assertEqual(eval_run.main(["run", "handoff", "--run"]), 2)

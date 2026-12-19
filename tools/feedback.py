@@ -20,7 +20,7 @@ def summarize(folder):
                     row = json.loads(line)
                     counts[row["gate"]] += 1
                     records += 1
-                    unknown += row.get("usage_known") is False
+                    unknown += row.get("usage_known") is not True
     return dict(schema=1, records=records, gates=counts, usage_unknown=unknown)
 
 

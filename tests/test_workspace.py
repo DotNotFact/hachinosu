@@ -9,6 +9,21 @@ api = runpy.run_path(str(ROOT / "tools/workspace.py"))
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_explicit_init_rejects_recursive_and_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp).resolve() / "template"
+            src.mkdir()
+            (src / "AGENTS.md").write_text("guide")
+            with self.assertRaises(ValueError):
+                api["initialize"](src / "nested", src)
+            dest = src.parent / "empty folder"
+            dest.mkdir()
+            api["initialize"](dest, src)
+            (dest / "AGENTS.md").write_text("mine")
+            with self.assertRaises(ValueError):
+                api["initialize"](dest, src)
+            self.assertEqual((dest / "AGENTS.md").read_text(), "mine")
+
     def test_scoped_create(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

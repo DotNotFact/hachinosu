@@ -48,7 +48,9 @@ def check_file(path):
                 errors.append(f"{path}:{no}: {key} должен быть int >= 0")
             elif typ is str and not isinstance(rec[key], str):
                 errors.append(f"{path}:{no}: {key} должен быть строкой")
-        for field in ("owner_returns", "spec_answers"):
+        if "usage_known" in rec and type(rec["usage_known"]) is not bool:
+            errors.append(f"{path}:{no}: usage_known must be boolean")
+        for field in ("owner_returns", "spec_answers", "elapsed_ms"):
             if field in rec and (type(rec[field]) is not int or rec[field] < 0):
                 errors.append(f"{path}:{no}: invalid counter {field}")
         if "gate" in rec and (not isinstance(rec["gate"], str) or rec["gate"] not in GATES):

@@ -8,6 +8,7 @@ import runpy
 import subprocess
 import sys
 import time
+from statistics import median
 from pathlib import Path
 
 from checkpoint import Checkpoint, Lock, now
@@ -71,7 +72,12 @@ def validate(job):
 def wait_for(request_id, seconds):
     proc = subprocess.run(["orca", "agent", "wait", request_id, "--timeout", str(seconds), "--json"],
                           capture_output=True, timeout=seconds, check=True)
-    response = json.loads(proc.stdout)
+    try:
+        response = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(response, dict):
+        return False
     result = response.get("result")
     if response.get("ok") is not True or not isinstance(result, dict):
         return False
@@ -100,7 +106,8 @@ def run_round(job):
             raise ValueError("already recorded")
         if not pending:
             cp.pending(job)
-        deadline = time.monotonic() + job["seconds"]
+        started = time.monotonic()
+        deadline = started + job["seconds"]
         gate, outcome = "skip", "blocked"
         reason = "worker"
         try:
@@ -124,6 +131,7 @@ def run_round(job):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             reason = type(error).__name__
         rec = {"ts": now(), "session": "conductor", "round": prior["seq"] + 1,
+               "elapsed_ms": round(1000 * (time.monotonic() - started)),
                "task": job["task"], "model": "external", "gate": gate, "outcome": outcome,
                "reason": reason, "tokens_in": 0, "tokens_out": 0, "usage_known": False}
         for key in ("spec_answers", "owner_returns", "skills_loaded", "skills_expected"):
@@ -149,6 +157,11 @@ def metrics(rows):
               ("Точность выбора скиллов", f"{hits}/{loads}" if loads else "—")]
     for field, title in (("spec_answers", "Ответы из спеки"), ("owner_returns", "Возвраты к автору")):
         values.append((title, sum(r[field] for r in rows if field in r) if any(field in r for r in rows) else "—"))
+    known = [r for r in rows if r.get("usage_known") is True]
+    elapsed = [r["elapsed_ms"] for r in rows if "elapsed_ms" in r]
+    values.extend([("Известен расход", f"{len(known)}/{len(rows)}"),
+                   ("Измерено токенов", sum(r["tokens_in"] + r["tokens_out"] for r in known) if known else "—"),
+                   ("Медиана времени, мс", median(elapsed) if elapsed else "—")])
     return values
 
 
