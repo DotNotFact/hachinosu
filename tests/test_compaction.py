@@ -9,6 +9,30 @@ spec.loader.exec_module(compaction)
 
 
 class CompactionTest(unittest.TestCase):
+    def test_pending_call_survives_even_when_last_message_exceeds_budget(self):
+        messages = [{"content": "done"}, {"tool_calls": ["a", "b"]},
+                    {"tool_call_id": "b", "content": "x" * 1000}]
+        self.assertFalse(compaction.is_pair_boundary(messages, len(messages)))
+        self.assertEqual(compaction.choose_cut(messages, 0), 1)
+
+    def test_parallel_structured_callbacks_can_finish_out_of_order(self):
+        messages = [{"tool_calls": [{"id": "a"}, {"id": "b"}]},
+                    {"tool_call_id": "b"}, {"tool_call_id": "a"}]
+        self.assertFalse(compaction.is_pair_boundary(messages, 2))
+        self.assertTrue(compaction.is_pair_boundary(messages, 3))
+        self.assertEqual(compaction.choose_cut(messages, 0), 3)
+
+    def test_missing_or_duplicate_call_ids_cannot_be_compacted(self):
+        for calls in ([{}], ["a", "a"], [None], [""], "a"):
+            with self.assertRaises(ValueError):
+                compaction.choose_cut([{"tool_calls": calls}], 0)
+        for result in ("missing", "", []):
+            with self.assertRaises(ValueError):
+                compaction.choose_cut([{"tool_call_id": result}], 0)
+        self.assertFalse(compaction.is_pair_boundary([], -1))
+        self.assertFalse(compaction.is_pair_boundary([], 1))
+        self.assertTrue(compaction.is_pair_boundary([], 0))
+
     def test_threshold_reserve_wins_when_smaller(self):
         self.assertEqual(compaction.threshold(1000, 900), 100)
 

@@ -28,16 +28,38 @@ def estimate_tokens(text):
     return max(1, len(text) // 4)
 
 
-def is_pair_boundary(messages, i):
-    """Разрез перед messages[i] безопасен, если все tool call до этого закрыты результатом."""
-    if i <= 0 or i >= len(messages):
-        return True
+def _last_boundary(messages, limit):
+    """Keep the entire open group, including any results already received."""
+    boundary = 0
     pending = set()
-    for message in messages[:i]:
-        pending.update(message.get("tool_calls") or [])
-        if message.get("tool_call_id"):
-            pending.discard(message["tool_call_id"])
-    return not pending
+    for index in range(limit):
+        message = messages[index]
+        calls = message.get("tool_calls")
+        if calls is not None:
+            if not isinstance(calls, (list, tuple)):
+                raise ValueError("invalid tool calls")
+            for call in calls:
+                key = call.get("id") if isinstance(call, dict) else call
+                if not isinstance(key, str):
+                    raise ValueError("expected string tool call id")
+                if not key.strip() or key in pending:
+                    raise ValueError("missing/duplicate tool call id")
+                pending.add(key)
+        if message.get("tool_call_id") is not None:
+            key = message["tool_call_id"]
+            if not isinstance(key, str):
+                raise ValueError("expected string tool result id")
+            if key not in pending:
+                raise ValueError("unexpected tool result")
+            pending.remove(key)
+        if not pending:
+            boundary = index + 1
+    return boundary
+
+
+def is_pair_boundary(messages, i):
+    """Разрез допустим, когда каждый вызов перед ним получил результат."""
+    return 0 <= i <= len(messages) and _last_boundary(messages, i) == i
 
 
 def choose_cut(messages, budget):
@@ -48,9 +70,7 @@ def choose_cut(messages, budget):
         if total > budget:
             break
         cut = index
-    while cut > 0 and not is_pair_boundary(messages, cut):
-        cut -= 1
-    return cut
+    return _last_boundary(messages, cut)
 
 
 def render_checkpoint(sections):
