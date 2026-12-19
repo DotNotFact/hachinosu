@@ -1,6 +1,6 @@
 # Evals: review
 
-Формат зафиксирован в `skills\README.md`. Опора: `SKILL.md` этого скилла, `rules\verification.md`, `agents\critic.md`/`eval-critic.md`.
+Формат — skills/README.md. Критерии — SKILL.md.
 
 ### Кейс 1: ревью готового диффа (явный вызов)
 **prompt:** «Вот дифф с правками в claims-check и новый тест. Сделай враждебное ревью.»

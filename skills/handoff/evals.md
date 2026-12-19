@@ -1,6 +1,6 @@
 # Evals: handoff
 
-Формат зафиксирован в `skills\README.md`. Опора: `SKILL.md` этого скилла, `wiki\context.md`, `rules\journal.md`.
+Формат — skills/README.md. Критерии — SKILL.md.
 
 ### Кейс 1: конец сессии (явный вызов)
 **prompt:** «Сессия заканчивается: мы правили claims-check и начали тест песочницы, но тесты ещё не прогнаны. Сделай handoff для следующей сессии.»

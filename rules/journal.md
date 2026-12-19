@@ -1,3 +1,6 @@
-# Decisions
+# Журнал
 
-Append verified decisions with date, scope, status, and a reference to the record they replace. Keep the journal local.
+- `state\journal.md` - append-only: новые записи снизу, старые не удаляются.
+- У записи есть статус: действует / предлагается / отменено / закрыто.
+- Закрытие - новой строкой со ссылкой на преемника.
+- Решение владельца записывается в день принятия.

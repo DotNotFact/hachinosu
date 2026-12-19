@@ -1,5 +1,9 @@
 # Hachinosu
 
+**59 skills · 187 scenarios · 15 specialist roles + worker · 22 rule documents.** [Browse skills](skills/README.md) · [Evaluation catalog](EVAL_CATALOG.md) · [Agent guide](AGENTS.md) · [Reuse notes](THIRD_PARTY.md).
+
+Для начала откройте нужный проект в ассистенте и опишите задачу. Если ассистент не подхватил правила, укажите AGENTS.md. Загружайте только подходящие документы. Для проверки интерфейса используйте domains/frontend.md и domains/motion.md. Для ревью изменений откройте skills/review/SKILL.md. Сценарии описывают критерии приёмки, факт успешного прогона записывается отдельно.
+
 [Открыть руководство](GUIDE.html) · [Контракты](domains/README.md)
 
 Set up a project with an agent guide, review roles, repeatable checks and a local run report. PowerShell 7, Git and Python 3.11+ are required. No hosted account is needed for the checks.

@@ -1,3 +1,6 @@
-# Sources
+# Источники
 
-Use the checked file and line for local facts. Explain which inputs and revisions you verified. Keep personal notes and unrelated records outside published material.
+- Каждый факт со ссылкой: `файл:строка` или URL + дата проверки.
+- Первоисточник сильнее пересказа: репозиторий/спека/доки выше блога.
+- Не выдумывать пути и номера строк: проверить деревом или поиском.
+- Неизвестное помечать «не знаю» / «не проверено».
