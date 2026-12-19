@@ -147,12 +147,20 @@ def run_round(job):
         return outcome == "done"
 
 
+def display_outcome(row):
+    if (row["outcome"] == "blocked" and row["gate"] == "skip"
+            and row.get("state") == "stopped" and row.get("reason") == "cancelled"):
+        return "Остановлено"
+    return row["outcome"]
+
+
 def metrics(rows):
     measured = [r for r in rows if "skills_expected" in r and "skills_loaded" in r]
     hits = sum(len(set(r["skills_expected"]) & set(r["skills_loaded"])) for r in measured)
     loads = sum(len(set(r["skills_loaded"])) for r in measured)
     values = [("Раунды и прогоны", len(rows)), ("Гейт пройден", sum(r["gate"] == "ok" for r in rows)),
-              ("Блокировки", sum(r["outcome"] == "blocked" for r in rows)),
+              ("Блокировки", sum(display_outcome(r) == "blocked" for r in rows)),
+              ("Остановлено по запросу", sum(display_outcome(r) == "Остановлено" for r in rows)),
               ("Лимит исчерпан", sum(r["outcome"] == "budget" for r in rows)),
               ("Точность выбора скиллов", f"{hits}/{loads}" if loads else "—")]
     for field, title in (("spec_answers", "Ответы из спеки"), ("owner_returns", "Возвраты к автору")):
@@ -172,7 +180,7 @@ def dashboard():
             raise ValueError("invalid trace, run trace-check")
         rows.extend(json.loads(s) for s in path.read_text(encoding="utf-8").splitlines() if s.strip())
     cards = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics(rows))
-    table = "".join(f"<tr><td>{i}</td><td>{r['gate']}</td><td>{r['outcome']}</td></tr>"
+    table = "".join(f"<tr><td>{i}</td><td>{r['gate']}</td><td>{display_outcome(r)}</td></tr>"
                     for i, r in enumerate(sorted(rows, key=lambda x:x["ts"], reverse=True)[:12], 1))
     out = ROOT / "local" / "dashboard.html"
     out.parent.mkdir(exist_ok=True)
