@@ -497,6 +497,16 @@ def _call_completed(call):
 
 
 def fork(session_path, new_path):
+    """Форкнуть сессию в новый каталог; возвращает состояние потомка.
+
+    `session_path` - экземпляр Checkpoint или путь к каталогу сессии.
+    Контракт несохранённых записей: ветка экземпляра проверяет
+    has_queued_writes() и отказывает (RuntimeError) - in-memory очередь
+    в форк не попадает. Ветка пути форкает только сохранённое состояние:
+    in-memory очередь другого живого экземпляра по пути не видна
+    (реестра экземпляров нет), поэтому при живом Checkpoint с
+    несохранёнными записями используйте метод экземпляра или flush().
+    """
     if isinstance(session_path, Checkpoint):
         if session_path.has_queued_writes():
             raise RuntimeError(

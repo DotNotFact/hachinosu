@@ -13,7 +13,8 @@
   - IPv4-адреса - только при redact_ips=True (CLI --redact-ips): по умолчанию выключено,
     чтобы не ломать версии вида 1.2.3.4 и не перекрашивать локальные адреса.
 Счётчики токенов и кэша (tokens_in, tokens_out, cache_read_tokens,
-cache_write_tokens) - не PII и не редактируются.
+cache_write_tokens и их singular-формы input_token, output_token, token_in,
+token_out, cache_read_token, cache_write_token) - не PII и не редактируются.
 
 API:
     sanitize_text(text, redact_ips=False) -> str
@@ -39,6 +40,8 @@ REDACTED_USER = "<redacted>"
 
 PROTECTED_TOKEN_FIELDS = frozenset({
     "tokens_in", "tokens_out", "cache_read_tokens", "cache_write_tokens",
+    "input_token", "output_token", "token_in", "token_out",
+    "cache_read_token", "cache_write_token",
 })
 SENSITIVE_KEYS = frozenset({
     "api_key", "apikey", "token", "secret", "password", "passwd", "pwd",
@@ -158,6 +161,14 @@ def sanitize_data(value, redact_ips=False):
         for key, item in value.items():
             clean_key = (sanitize_text(key, redact_ips=redact_ips)
                           if isinstance(key, str) else key)
+            if isinstance(clean_key, str) and clean_key in result:
+                # Коллизия после редакции (например, два пути с разными
+                # юзерами -> один <redacted>): данные не теряем, добавляем
+                # различающий суффикс.
+                suffix = 2
+                while f"{clean_key}#{suffix}" in result:
+                    suffix += 1
+                clean_key = f"{clean_key}#{suffix}"
             if is_sensitive_key(key):
                 result[clean_key] = REDACTED
             else:

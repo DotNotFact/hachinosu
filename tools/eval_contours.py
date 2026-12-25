@@ -388,6 +388,21 @@ def regression_check(current_summary, baseline_report):
             "baseline_summary": None,
         }
     base_summary = baseline_report["summary"]
+    if _pass_ratio(base_summary) is None:
+        # Битый summary (валидный JSON-словарь без годных skills_total/
+        # skills_passed) — не «ok по молчанию»: старый код сравнений не
+        # делал и возвращал тихий ok (№127, P2). Контракт: baseline_missing
+        # и exit 1. Валидный summary от этого инструмента всегда имеет
+        # skills_total >= 1 (пустая selection отсекается раньше).
+        return {
+            "status": "baseline_missing",
+            "reasons": ["baseline summary has no usable skills_total/skills_passed"],
+            "baseline_pass_ratio": None,
+            "current_pass_ratio": _pass_ratio(current_summary),
+            "baseline_attempt_pass_ratio": None,
+            "current_attempt_pass_ratio": None,
+            "baseline_summary": None,
+        }
     reasons = []
     baseline_ratio = _pass_ratio(base_summary)
     current_ratio = _pass_ratio(current_summary)

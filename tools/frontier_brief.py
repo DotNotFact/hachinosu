@@ -128,8 +128,17 @@ def changed_files(root, base, head):
         if not line.strip():
             continue
         added, deleted, name = line.split("\t", 2)
+        renamed_from = None
+        if " => " in name:
+            # git numstat с --find-renames печатает переименование как
+            # "старый => новый" одним полем; в графе существует новый путь,
+            # старый берём для отображения (№127, P2).
+            old_part, new_part = name.split(" => ", 1)
+            renamed_from = old_part.strip() or None
+            name = new_part.strip()
         files.append({
             "path": name,
+            "renamed_from": renamed_from,
             "added": int(added) if added.isdigit() else None,
             "deleted": int(deleted) if deleted.isdigit() else None,
         })
@@ -140,7 +149,7 @@ def test_map(root, changed_paths):
     """Map each changed local code file to the test modules that depend on it."""
     affected = load_affected_tools(root)
     scans = affected.build_graph(root)
-    tests = affected._test_files(root)
+    tests = affected.test_files(root)
     closures = {}
     for test in tests:
         seen = set()
@@ -259,7 +268,10 @@ def render_markdown(data):
         "|---|---:|---:|",
     ]
     for item in data["changed_files"]:
-        lines.append(f"| `{item['path']}` | {item['added'] if item['added'] is not None else '?'} | "
+        shown = item["path"]
+        if item.get("renamed_from"):
+            shown = f"{item['renamed_from']} => {item['path']}"
+        lines.append(f"| `{shown}` | {item['added'] if item['added'] is not None else '?'} | "
                      f"{item['deleted'] if item['deleted'] is not None else '?'} |")
     lines += [
         "",

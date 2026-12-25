@@ -84,6 +84,15 @@ def _test_files(root):
                   for path in base.glob("test_*.py") if path.is_file())
 
 
+def test_files(root):
+    """Публичная обёртка: отсортированный список тестовых модулей (posix-пути).
+
+    Внешние потребители (например tools\\frontier_brief.py) используют эту
+    функцию, а не приватный `_test_files`.
+    """
+    return _test_files(root)
+
+
 def _module_name(rel):
     return ".".join(Path(rel).with_suffix("").parts)
 

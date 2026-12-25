@@ -460,6 +460,30 @@ class EvalContoursTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--regression", err)
 
+    def test_regression_gate_broken_baseline_summary_is_not_ok(self):
+        # Валидный JSON со словарём summary без годных полей — не «тихий ok»:
+        # статус baseline_missing и exit 1 (№127, P2).
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        audits = root / "state" / "audits"
+        audits.mkdir(parents=True, exist_ok=True)
+        (audits / "eval-contours-full.json").write_text(json.dumps({
+            "schema": 1,
+            "mode": "full",
+            "summary": {"garbage": True},
+        }), encoding="utf-8")
+        code, out, err = run_cli("--mode", "full", "--root", str(root),
+                                 "--regression", "--json")
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(report["summary"]["skills_failed"], 0)
+        self.assertEqual(report["regression"]["status"], "baseline_missing")
+        self.assertTrue(report["regression"]["baseline_exists"])
+        reasons = "; ".join(report["regression"]["reasons"])
+        self.assertIn("skills_total", reasons)
+
     def test_regression_gate_explicit_baseline_and_stats_ratio(self):
         root = Path(self.tmp.name) / "repo"
         root.mkdir()

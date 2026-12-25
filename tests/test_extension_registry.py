@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -206,6 +207,30 @@ class ExtensionRegistryTests(unittest.TestCase):
         self.assertEqual(result["code"], 0)
         self.assertTrue(result["cleanup_ran"])
         self.assertEqual(calls, [1])
+
+    def test_dispose_cleanup_may_use_registry_without_deadlock(self):
+        # Cleanup исполняется ВНЕ лока реестра: вызов register/dispose из
+        # cleanup не должен дедлокиться на файловом замке (№127, P2).
+        # До фикса (cleanup под локом) поток виснал бы -> join по таймауту.
+        self.registry.register(self.entry())
+        done = []
+
+        def cleanup():
+            result = self.registry.register(
+                self.entry(name="helper", origin="skills/helper"))
+            done.append(result["code"])
+
+        worker = threading.Thread(
+            target=lambda: self.registry.dispose("demo", cleanup=cleanup))
+        worker.daemon = True
+        worker.start()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive(),
+                         "dispose завис: cleanup под локом реестра")
+        self.assertEqual(done, [0])
+        statuses = {row["name"]: row["status"] for row in self.registry.list()}
+        self.assertEqual(statuses["demo"], "disposed")
+        self.assertEqual(statuses["helper"], "registered")
 
     def test_dispose_rejects_non_callable_cleanup(self):
         self.registry.register(self.entry())

@@ -346,6 +346,24 @@ class ForkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "тот же каталог"):
             checkpoint.fork(self.root, self.root)
 
+    def test_fork_refuses_instance_with_unsaved_writes_then_forks_after_flush(self):
+        # Контракт fork() (docstring): ветка экземпляра отказывает при
+        # in-memory очереди; durability="exit" копит записи детерминированно
+        # (воркер только у "async"). Ветка пути форкает сохранённое состояние.
+        cp = checkpoint.Checkpoint(self.root, durability="exit")
+        cp.init()
+        cp.pending({"calls": [{"id": "c1", "name": "read"}]})
+        self.assertTrue(cp.has_queued_writes())
+        with self.assertRaisesRegex(RuntimeError, "несохранённые"):
+            cp.fork(self.first)
+        cp.flush()
+        self.assertFalse(cp.has_queued_writes())
+        cp.fork(self.first)
+        child = checkpoint.Checkpoint(self.first)
+        self.assertEqual(child.load()["data"], cp.load()["data"])
+        self.assertEqual(child.open_pending(),
+                         [{"calls": [{"id": "c1", "name": "read"}]}])
+
     def test_fork_cli(self):
         cp = checkpoint.Checkpoint(self.root)
         cp.init()

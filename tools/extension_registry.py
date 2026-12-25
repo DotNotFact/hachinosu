@@ -25,12 +25,13 @@ Rules:
     refused (exit 1); the old extension must be disposed first.
   - dispose(name, cleanup=None) is idempotent and runs cleanup at most once.
     An unknown name is refused (exit 1) and cleanup is never called. For a
-    registered extension the cleanup callable (if provided) runs exactly once
-    while the registry lock is held, then status becomes "disposed" and
-    disposed_at is set. A repeated dispose returns code 0 with
-    already_disposed=true and does not call cleanup again. If cleanup raises,
-    nothing is saved: the record stays "registered" and the exception
-    propagates.
+    registered extension the record transitions to "disposed" under the
+    registry lock (status + disposed_at saved atomically), then cleanup (if
+    provided) runs exactly once OUTSIDE the lock - the callable may call the
+    registry (register/dispose) without deadlocking on the file lock. A
+    repeated dispose returns code 0 with already_disposed=true and does not
+    call cleanup again. If cleanup raises, the transition is rolled back: the
+    record stays "registered" and the exception propagates.
   - The JSON document is read and written under checkpoint.Lock and replaced
     atomically (temporary file + fsync + os.replace).
   - Strict JSON: duplicate keys and NaN/Infinity are rejected (exit 2).
@@ -353,21 +354,39 @@ class ExtensionRegistry:
                     "cleanup_ran": False,
                     "registry": str(self.path),
                 }
-            cleanup_ran = False
-            if cleanup is not None:
-                _invoke_cleanup(cleanup, copy.deepcopy(record))
-                cleanup_ran = True
+            cleanup_record = copy.deepcopy(record)
             record["status"] = "disposed"
             record["disposed_at"] = _now()
             save_registry(self.path, document)
-            return {
-                "ok": True,
-                "code": 0,
-                "extension": copy.deepcopy(record),
-                "already_disposed": False,
-                "cleanup_ran": cleanup_ran,
-                "registry": str(self.path),
-            }
+            result_record = copy.deepcopy(record)
+        # Cleanup вне лока: произвольный код вызывающего не должен исполняться
+        # под блокировкой реестра (reentrant register/dispose из cleanup
+        # иначе дедлокится на файловом замке). При сбое - откат перехода:
+        # запись остаётся "registered", повторный dispose снова выполнит
+        # cleanup (контракт модуля и tests test_dispose_cleanup_failure_*).
+        if cleanup is not None:
+            try:
+                _invoke_cleanup(cleanup, cleanup_record)
+            except Exception:
+                with self._lock():
+                    document = load_registry(self.path)
+                    stale = next(
+                        (item for item in document["extensions"]
+                         if item["name"] == name),
+                        None)
+                    if stale is not None and stale["status"] == "disposed":
+                        stale["status"] = "registered"
+                        stale["disposed_at"] = None
+                        save_registry(self.path, document)
+                raise
+        return {
+            "ok": True,
+            "code": 0,
+            "extension": result_record,
+            "already_disposed": False,
+            "cleanup_ran": cleanup is not None,
+            "registry": str(self.path),
+        }
 
 
 def register(entry, root=None, registry_path=None):

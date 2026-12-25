@@ -137,6 +137,27 @@ class SanitizeDataTest(unittest.TestCase):
                         EMAIL, PHONE, TOKEN_GH):
             self.assertNotIn(secret, json.dumps(clean))
 
+    def test_singular_token_counters_are_protected(self):
+        # SENSITIVE_PARTS ловит "_token"-окончания; singular-счётчики должны
+        # быть в protect-списке наравне с множественным числом (№127, P2).
+        data = {"input_token": 12, "output_token": 34, "token_in": 5,
+                "token_out": 7, "cache_read_token": 1, "cache_write_token": 2}
+        self.assertEqual(pii_sanitizer.sanitize_data(data), data)
+        self.assertFalse(pii_sanitizer.has_pii(data))
+
+    def test_colliding_sanitized_keys_do_not_lose_values(self):
+        # Два пути с разными юзерами после редакции дают одинаковый ключ:
+        # значения не должны затираться молча (№127, P2).
+        data = {WIN_USERS + "\\Alice\\repo": 1, WIN_USERS + "\\Bob\\repo": 2}
+        clean = pii_sanitizer.sanitize_data(data)
+        self.assertEqual(len(clean), 2)
+        self.assertEqual(sorted(clean.values()), [1, 2])
+        keys = sorted(clean)
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertNotIn("Alice", json.dumps(clean))
+        self.assertNotIn("Bob", json.dumps(clean))
+        self.assertFalse(pii_sanitizer.has_pii(clean))
+
     def test_sanitize_messages_redacts_content_and_tool_output_without_mutation(self):
         messages = [
             {"role": "system", "content": "system prompt"},

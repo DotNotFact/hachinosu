@@ -99,6 +99,22 @@ class FrontierBriefTests(unittest.TestCase):
         self.assertIn("| 2 | Новый пункт | done 25.12 |", text)
         self.assertIn("tools/sample.py", text)
 
+    def test_changed_files_parses_rename_and_renders_it(self):
+        # git numstat с --find-renames печатает "старый => новый" одним
+        # полем; парсер не должен считать всю строку путём (№127, P2).
+        self.git("mv", "README.md", "README2.md")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "rename readme")
+        new_head = self.git("rev-parse", "HEAD").strip()
+        files = frontier_brief.changed_files(self.root, self.head, new_head)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["path"], "README2.md")
+        self.assertEqual(files[0]["renamed_from"], "README.md")
+        data = frontier_brief.collect(self.root, base=self.head)
+        self.assertEqual(data["changed_files"][0]["renamed_from"], "README.md")
+        text = frontier_brief.render_markdown(data)
+        self.assertIn("README.md => README2.md", text)
+
     def test_default_base_is_parent_of_first_today_commit(self):
         out_file = self.root / "brief.md"
         proc = subprocess.run(
