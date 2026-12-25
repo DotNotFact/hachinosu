@@ -34,8 +34,15 @@ LIMIT = 150
 MAX_TOKENS = 1536
 CONSULT_MAX_TOKENS = 512
 BUDGET = 24000
-# consult repeats the skill note in all 10 panel prompts; real skills fit only in this budget.
-BUDGET_CONSULT = 72000
+# consult repeats the skill note in all 10 panel prompts; guard on total
+# reservations. 96000: headroom for the largest real skill (handoff ~6.1KB)
+# plus growth; margin canary per route in tests/test_pipeline.py.
+BUDGET_CONSULT = 96000
+
+
+def reserved_bytes(prompt, limit):
+    # Prompt byte length is a conservative token bound; reservations and budgets are in tokens.
+    return len(prompt.encode()) + 256 + limit
 TEAMS = (
     ("requirements", "UX states", "architecture", "data contracts", "performance"),
     ("adversarial review", "accessibility", "security", "tests", "rollback"),
@@ -182,8 +189,7 @@ class Supervisor:
         else:
             extra = ()
         limit = max_tokens if max_tokens is not None else (4096 if self.data["task"] == "swarm" else MAX_TOKENS)
-        # Prompt byte length is a conservative token bound; reservations and budgets are in tokens.
-        reserved = [len(p.encode()) + 256 + limit for p in prompts]
+        reserved = [reserved_bytes(p, limit) for p in prompts]
         if budget is None:
             budget = BUDGET_CONSULT if self.data["task"] == "swarm" else BUDGET
         if self.data["tokens_in"] + self.data["tokens_out"] + sum(reserved) > budget:

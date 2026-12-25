@@ -108,6 +108,33 @@ class PipelineTests(unittest.TestCase):
                 self.assertFalse(any("Relevant Hachinosu skill" in prompt for prompt in prompts[10:]))
                 self.assertEqual(supervisor.data["state"], "draft")
 
+    def test_consult_budget_margin_real_skills(self):
+        # канарейка: запас бюджета consult на каждом маршруте должен оставаться
+        # заметным, иначе рост SKILL.md упрётся в "round budget" в бою
+        routes = json.loads((ROOT / "tools/routing.json").read_text(encoding="utf-8"))
+        for name, cases in routes.items():
+            with self.subTest(route=name):
+                self.install_skill(name)
+                prompts = []
+
+                def answer(conn, prompt, max_tokens=None):
+                    prompts.append(prompt)
+                    return "ok", (3, 2)
+
+                supervisor = p.Supervisor(1, name, "tmp-" + name)
+                with patch.object(p, "request", answer):
+                    supervisor.consult(cases[0][0], "key-" + name)
+                panel = prompts[:10]
+                self.assertEqual(len(panel), 10)
+                reserved = sum(p.reserved_bytes(item, p.CONSULT_MAX_TOKENS)
+                               for item in panel)
+                margin = p.BUDGET_CONSULT - reserved
+                self.assertGreaterEqual(
+                    margin, 4096,
+                    f"маршрут {name}: запас consult-бюджета {margin} байт "
+                    f"(reserved {reserved} из {p.BUDGET_CONSULT}); ужми "
+                    f"skills/{name}/SKILL.md или обоснуй рост BUDGET_CONSULT")
+
     def test_development_draft_injects_relevant_skill(self):
         text = self.install_skill("review")
         p.enqueue("tools/example.py", "1", "1", "Сделай ревью исправления очереди")

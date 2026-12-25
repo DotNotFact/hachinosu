@@ -120,6 +120,30 @@ class FrontierBriefTests(unittest.TestCase):
             code = frontier_brief.main(["--root", str(self.root / "missing")])
         self.assertEqual(code, 2)
 
+    def test_bad_base_exits_2(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = frontier_brief.main(["--root", str(self.root), "--base", "deadbeef"])
+        self.assertEqual(code, 2)
+
+    def test_base_not_ancestor_exits_2_and_does_not_write(self):
+        # боковая ветка от base: её коммит не является предком HEAD
+        self.git("checkout", "-q", "-b", "side", self.base)
+        self.write("tools/sample.py", "VALUE = 3\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "side change")
+        side = self.git("rev-parse", "HEAD").strip()
+        self.git("checkout", "-q", self.head)
+        out_file = self.root / "state" / "audits" / "frontier-review-brief.md"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text("good brief\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = frontier_brief.main(["--root", str(self.root), "--base", side,
+                                        "--out", str(out_file)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "good brief\n")
+
 
 if __name__ == "__main__":
     unittest.main()

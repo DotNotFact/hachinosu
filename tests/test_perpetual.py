@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -597,9 +598,12 @@ class ReviewFixesTests(unittest.TestCase):
             with self.subTest(exception=exception.__name__):
                 appended = []
                 out = io.StringIO()
+                seen = Path(tempfile.mkdtemp()) / "findings-seen.json"
+                self.addCleanup(shutil.rmtree, seen.parent, ignore_errors=True)
                 with mock.patch.object(perpetual, "heartbeat"), \
                         mock.patch.object(perpetual, "append_round", side_effect=appended.append), \
                         mock.patch.object(perpetual, "render_dashboard") as dashboard, \
+                        mock.patch.object(perpetual, "SEEN_FINDINGS", seen), \
                         mock.patch.object(perpetual, "lane_counts", side_effect=exception("boom")), \
                         redirect_stdout(out):
                     rec = perpetual.run_one(5, "counts", "auto")
@@ -903,9 +907,12 @@ class ReviewFixesTests(unittest.TestCase):
         self.assertEqual(extra["model"], "mistral5")
 
     def test_run_one_forwards_review_timeout(self):
+        seen = Path(tempfile.mkdtemp()) / "findings-seen.json"
+        self.addCleanup(shutil.rmtree, seen.parent, ignore_errors=True)
         with mock.patch.object(perpetual, "heartbeat"), \
                 mock.patch.object(perpetual, "append_round"), \
                 mock.patch.object(perpetual, "render_dashboard"), \
+                mock.patch.object(perpetual, "SEEN_FINDINGS", seen), \
                 mock.patch.object(perpetual, "lane_reviewer", return_value=([], "ok", {"model": "m"})) as reviewer, \
                 redirect_stdout(io.StringIO()):
             rec = perpetual.run_one(3, "reviewer", "m", review_timeout=777)
@@ -1378,6 +1385,76 @@ class LoopConfigIntegrationTests(unittest.TestCase):
         argv = popen.call_args.args[0]
         self.assertNotIn("--loop-config", argv)
         self.assertNotIn("--loop-control", argv)
+
+
+class FindingDedupTests(unittest.TestCase):
+    def test_finding_key_normalizes_whitespace_and_ignores_invalid(self):
+        base = {"severity": "СУЩ", "claim": "бэклог: пропущены номера"}
+        spaced = {"severity": "СУЩ", "claim": "бэклог:  пропущены\nномера "}
+        self.assertEqual(perpetual.finding_key("backlog", base),
+                         perpetual.finding_key("backlog", spaced))
+        self.assertNotEqual(perpetual.finding_key("backlog", base),
+                            perpetual.finding_key("counts", base))
+        self.assertIsNone(perpetual.finding_key("backlog", {"claim": "  "}))
+        self.assertIsNone(perpetual.finding_key("backlog", "not a dict"))
+
+    def test_dedup_counts_new_then_repeated(self):
+        findings = [{"severity": "МЕЛ", "claim": "one"},
+                    {"severity": "МЕЛ", "claim": "two"},
+                    {"severity": "МЕЛ", "claim": ""}]
+        count, keys = perpetual.dedup_findings(findings, "queue", [])
+        self.assertEqual(count, 3)  # one, two и находка без ключа
+        self.assertEqual(len(keys), 2)
+        count2, keys2 = perpetual.dedup_findings(findings, "queue", keys)
+        self.assertEqual(count2, 1)  # новый только claim-less
+        self.assertEqual(keys2, [])
+        count3, _ = perpetual.dedup_findings([], "queue", keys)
+        self.assertEqual(count3, 0)
+
+    def test_seen_findings_roundtrip_corruption_and_cap(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "findings-seen.json"
+            self.assertEqual(perpetual.load_seen_findings(path), [])
+            perpetual.save_seen_findings(["a" * 64, "b" * 64], path)
+            self.assertEqual(perpetual.load_seen_findings(path), ["a" * 64, "b" * 64])
+            path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(perpetual.load_seen_findings(path), [])
+            path.write_text(json.dumps({"schema": 2, "keys": ["x"]}), encoding="utf-8")
+            self.assertEqual(perpetual.load_seen_findings(path), [])
+            with mock.patch.object(perpetual, "SEEN_FINDINGS_CAP", 3):
+                perpetual.save_seen_findings(["1", "2", "3", "4", "5"], path)
+            self.assertEqual(perpetual.load_seen_findings(path), ["3", "4", "5"])
+
+    def test_run_one_counts_repeated_findings_as_not_new(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            local = base / "local"
+            local.mkdir()
+            seen = base / "state" / "tasks" / "perpetual" / "findings-seen.json"
+            rounds = base / "state" / "tasks" / "perpetual" / "perpetual-rounds.jsonl"
+            findings = [{"severity": "МЕЛ", "claim": "одинаковая находка",
+                         "evidence": "e"}]
+            appended = []
+            with mock.patch.object(perpetual, "SEEN_FINDINGS", seen), \
+                    mock.patch.object(perpetual, "ROUNDS", rounds), \
+                    mock.patch.object(perpetual, "LOCAL", local), \
+                    mock.patch.object(perpetual, "HEARTBEAT", local / "hb.json"), \
+                    mock.patch.object(perpetual, "DASHBOARD", local / "d.html"), \
+                    mock.patch.object(perpetual, "STOPFILE", local / "stop"), \
+                    mock.patch.object(perpetual, "lane_counts",
+                                      return_value=(findings, "ok")), \
+                    mock.patch.object(perpetual, "append_round",
+                                      side_effect=appended.append), \
+                    mock.patch.object(perpetual, "render_dashboard"), \
+                    redirect_stdout(io.StringIO()):
+                first = perpetual.run_one(1, "counts", "auto")
+                second = perpetual.run_one(2, "counts", "auto")
+            self.assertEqual(first["new_findings"], 1)
+            self.assertEqual(first["repeated_findings"], 0)
+            self.assertEqual(second["new_findings"], 0)
+            self.assertEqual(second["repeated_findings"], 1)
+            self.assertEqual(second["findings"], findings)
+            self.assertEqual(len(perpetual.load_seen_findings(seen)), 1)
 
 
 if __name__ == "__main__":

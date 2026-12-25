@@ -33,8 +33,12 @@ DEFAULT_DURABILITY = "sync"
 DEFAULT_HISTORY_KEEP_LAST = 20
 DEFAULT_HISTORY_MARKER = "[history truncated]"
 TOOL_LOOP_KEYS = ("calls", "tool_calls", "pending_calls")
+# Терминальные статусы: и успех, и отказ завершают вызов для continue_pending
+# (мёртвый вызов не ретраится). Контракт синхронизирован с wiki\long-running.md
+# §Resume незавершённого tool-loop (тест-контракт в tests\test_checkpoint.py).
 COMPLETED_TOOL_STATUSES = frozenset(
-    {"done", "completed", "finished", "ok", "success"})
+    {"done", "completed", "finished", "ok", "success",
+     "error", "failed", "skipped", "cancelled"})
 
 
 def validate_durability(value):

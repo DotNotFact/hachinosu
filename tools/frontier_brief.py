@@ -11,7 +11,8 @@ CLI:
 Defaults:
   --base   parent of the first commit made today (or HEAD if none)
   --out    <root>/state/audits/frontier-review-brief.md
-Exit: 0 ok, 1 nothing to review or git error, 2 input error.
+Exit: 0 ok, 1 nothing to review (base == HEAD), 2 input or git error
+(including base that is not an ancestor of HEAD).
 """
 import argparse
 import importlib.util
@@ -174,6 +175,15 @@ def collect(root, base=None, done_marker="25.12"):
     else:
         _, resolved_base = default_base(root)
         base_commit = commit_info(root, resolved_base)
+    if resolved_base != head["sha"]:
+        # База должна быть предком HEAD: иначе диапазон base..HEAD бессмысленен
+        # (потомок/посторонний коммит дал бы пустой бриф и затёр бы хороший).
+        try:
+            git(root, "merge-base", "--is-ancestor", resolved_base, head["sha"])
+        except RuntimeError as exc:
+            raise ValueError(
+                f"base {resolved_base[:12]} не является предком HEAD "
+                f"(диапазон base..HEAD бессмысленен): {exc}") from exc
     commits = [line for line in git(
         root, "log", "--reverse", "--format=%h %s", f"{resolved_base}..{head['sha']}").splitlines()
         if line.strip()]

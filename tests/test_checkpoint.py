@@ -247,6 +247,21 @@ class DurabilityTest(unittest.TestCase):
         self.assertEqual(disk.open_pending(), [{"calls": [{"id": "c1"}]}])
         cp.close()
 
+    def test_async_worker_error_surfaces_on_flush(self):
+        # сбой записи в фоновом writer не глотается: flush поднимает ошибку
+        cp = checkpoint.Checkpoint(self.dir, durability="async")
+        cp.init()
+
+        def boom(self_cp, items):
+            raise OSError("disk full")
+
+        with mock.patch.object(checkpoint.Checkpoint, "_apply_batch", new=boom):
+            cp.commit({"goal": "x"})
+            with self.assertRaises(OSError):
+                cp.flush()
+        cp.close()
+        self.assertEqual(checkpoint.Checkpoint(self.dir).load()["seq"], 0)
+
     def test_exit_context_manager_flushes_on_exit(self):
         with checkpoint.Checkpoint(self.dir, durability="exit") as cp:
             cp.init()
@@ -415,6 +430,33 @@ class ToolLoopResumeTest(unittest.TestCase):
         result = self.cp.continue_pending()
         self.assertEqual(self.ids(result["remaining"]), ["x"])
         self.assertEqual(result["completed"], ["y"])
+
+    def test_terminal_failure_statuses_complete_call(self):
+        # error/failed/skipped/cancelled - терминальные: мёртвый вызов не ретраится
+        self.cp.pending({"calls": [
+            {"id": "c1", "name": "read"},
+            {"id": "c2", "name": "grep", "status": "failed"},
+            {"id": "c3", "name": "edit", "status": "skipped"},
+            {"id": "c4", "name": "run", "status": "cancelled"},
+            {"id": "c5", "name": "plan", "status": "error"},
+        ]})
+        result = self.cp.continue_pending()
+        self.assertEqual(self.ids(result["remaining"]), ["c1"])
+        self.assertEqual(sorted(result["completed"]), ["c2", "c3", "c4", "c5"])
+
+    def test_wiki_contract_statuses_and_marker_match_code(self):
+        # wiki\long-running.md (домашний канон) документирует контракт tool-loop
+        # и compact_history; расхождение wiki и кода = агент по документации
+        # ретраит мёртвый вызов. Публичный комплект поставляет свой wiki-документ
+        # из templates/public/ - там секции нет, контракт к нему не применим.
+        wiki = (Path(__file__).resolve().parents[1]
+                / "wiki" / "long-running.md").read_text(encoding="utf-8")
+        if "Resume незавершённого tool-loop" not in wiki:
+            self.skipTest("wiki без канонической секции tool-loop (публичный комплект)")
+        for status in sorted(checkpoint.COMPLETED_TOOL_STATUSES):
+            self.assertIn(status, wiki, f"статус {status} не упомянут в wiki")
+        self.assertIn(checkpoint.DEFAULT_HISTORY_MARKER, wiki)
+        self.assertIn(f"keep_last={checkpoint.DEFAULT_HISTORY_KEEP_LAST}", wiki)
 
     def test_complete_call_validates_id(self):
         for bad in ("", "   ", None, 1):

@@ -15,6 +15,11 @@ BLOCKED/REJECTED/ERROR). Без файла и флага поведение пр
 
 Правило: runner НЕ правит проект, НЕ коммитит, НЕ включает hachi loop.
 Пишет только local/ и state/tasks/perpetual/perpetual-rounds.jsonl.
+Дедупликация находок между раундами: new_findings считает только действительно
+новые находки (ключ = sha256(lane|severity|claim)), повторные попадают в
+repeated_findings; виденные ключи лежат в state/tasks/perpetual/findings-seen.json
+(атомарная запись, cap 10000, битый файл = fail-open). Стоп-правило «пустых
+раундов» считает раунды без новых находок.
 Reviewer (Basalt /v1/chat/completions) — только чтение, JSON-ответ
 валидируется; невалидный ответ = gate fail, а не «работает».
 """
@@ -49,6 +54,8 @@ ROUNDS = STATE / "perpetual-rounds.jsonl"
 QUEUE = STATE / "transcript-claims.jsonl"
 TASK_GATE = STATE / "task-gate.jsonl"
 LOOP_CONFIG = STATE / "loop.json"
+SEEN_FINDINGS = STATE / "findings-seen.json"
+SEEN_FINDINGS_CAP = 10000
 HEARTBEAT = LOCAL / "perpetual-heartbeat.json"
 PIDFILE = LOCAL / "perpetual.pid"
 STOPFILE = LOCAL / "perpetual.stop"
@@ -522,6 +529,67 @@ def lane_reviewer(round_no, model, timeout=REVIEW_TIMEOUT):
             conn.close()
 
 
+def finding_key(lane, finding):
+    """Устойчивый ключ находки: lane + severity + нормализованный claim (sha256).
+
+    Невалидная находка (не dict или пустой claim) -> None: такая находка
+    всегда считается новой, ключ для неё не сохраняется.
+    """
+    if not isinstance(finding, dict):
+        return None
+    claim = re.sub(r"\s+", " ", str(finding.get("claim", ""))).strip()
+    if not claim:
+        return None
+    raw = f"{lane}|{finding.get('severity', '')}|{claim}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_seen_findings(path=None):
+    """Виденные ключи находок; битый файл/схема -> пустой список (fail-open)."""
+    path = SEEN_FINDINGS if path is None else Path(path)
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(obj, dict) or obj.get("schema") != 1:
+        return []
+    keys = obj.get("keys")
+    if not isinstance(keys, list):
+        return []
+    return [key for key in keys if isinstance(key, str) and key]
+
+
+def save_seen_findings(keys, path=None):
+    """Атомарная запись виденных ключей с вытеснением старых (cap)."""
+    path = SEEN_FINDINGS if path is None else Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"schema": 1, "keys": keys[-SEEN_FINDINGS_CAP:]},
+                              ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def dedup_findings(findings, lane, seen):
+    """Разделяет находки на новые и повторные; возвращает (new_count, new_keys).
+
+    Находки без валидного claim всегда считаются новыми и ключа не имеют.
+    """
+    seen_set = set(seen)
+    new_keys = []
+    count = 0
+    for finding in findings:
+        key = finding_key(lane, finding)
+        if key is None:
+            count += 1
+            continue
+        if key in seen_set:
+            continue
+        seen_set.add(key)
+        new_keys.append(key)
+        count += 1
+    return count, new_keys
+
+
 def run_one(round_no, lane, model, review_timeout=REVIEW_TIMEOUT):
     started = time.monotonic()
     heartbeat("running", round_no, lane, os.getpid())
@@ -549,10 +617,19 @@ def run_one(round_no, lane, model, review_timeout=REVIEW_TIMEOUT):
         extra = {}
     if any(isinstance(f, dict) and f.get("severity") in ("КРИТ", "СУЩ") for f in findings):
         gate = "fail"
+    seen = load_seen_findings()
+    new_count, new_keys = dedup_findings(findings, lane, seen)
+    if new_keys:
+        try:
+            save_seen_findings(seen + new_keys)
+        except OSError as exc:
+            print(f"findings-seen не сохранён: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
     rec = {"ts": now_iso(), "round": round_no, "lane": lane, "gate": gate,
            "outcome": "continue" if gate == "ok" else "blocked",
            "elapsed_ms": round(1000 * (time.monotonic() - started)),
-           "findings": findings, "new_findings": len(findings),
+           "findings": findings, "new_findings": new_count,
+           "repeated_findings": len(findings) - new_count,
            "model": extra.get("model", "tier0"), "tokens_in": extra.get("tokens_in", 0),
            "tokens_out": extra.get("tokens_out", 0), "usage_known": extra.get("usage_known", False),
            "cache_read_tokens": extra.get("cache_read_tokens"),
@@ -572,6 +649,7 @@ def run_one(round_no, lane, model, review_timeout=REVIEW_TIMEOUT):
                    if rec.get("cache_read_tokens") is not None else "unknown")
     usd_text = str(rec["usd"]) if rec.get("usd") is not None else "unknown"
     print(f"round {round_no} [{lane}] gate={gate} findings={len(findings)} "
+          f"new={new_count} repeated={len(findings) - new_count} "
           f"tokens={tokens_text} cache={cache_text} usd={usd_text} "
           f"elapsed_ms={rec['elapsed_ms']}", flush=True)
     return rec
