@@ -213,6 +213,46 @@ class AffectedRepositoryFixture(unittest.TestCase):
         self.assertEqual(ran["tests"], ["tests/test_other.py"])
 
 
+class AffectedDeclaredDepsTests(unittest.TestCase):
+    def test_declared_affected_deps_resolve_dynamic_loader(self):
+        if not GIT:
+            self.skipTest("git required")
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            def git(*args):
+                subprocess.run(["git", "-C", str(root), *args], check=True,
+                               capture_output=True, env=_git_env())
+            git("init", "-q")
+            git("config", "user.email", "tester@localhost")
+            git("config", "user.name", "Test")
+            write(root / "tools" / "base.py", "VALUE = 1\n")
+            write(root / "tools" / "dynamic.py",
+                  "# affected-deps: tools/base.py\n"
+                  "import importlib.util\n"
+                  "def load(path):\n"
+                  "    return importlib.util.spec_from_file_location('x', path)\n"
+                  "import base\n"
+                  "VALUE = base.VALUE\n")
+            write(root / "tests" / "test_dynamic.py",
+                  "import sys\nfrom pathlib import Path\nimport unittest\n"
+                  "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))\n"
+                  "import dynamic\n"
+                  "class T(unittest.TestCase):\n"
+                  "    def test_x(self): self.assertEqual(dynamic.VALUE, 1)\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "init")
+            write(root / "tools" / "base.py", "VALUE = 2\n")
+            report = affected.analyze_repo(root, base="HEAD")
+            self.assertEqual(report["mode"], "affected")
+            self.assertEqual(report["tests"], ["tests/test_dynamic.py"])
+            self.assertEqual(report["unresolved"], [])
+            write(root / "tools" / "dynamic.py",
+                  "# affected-deps: tools/missing.py\nimport base\nVALUE = base.VALUE\n")
+            missing = affected.analyze_repo(root, base="HEAD")
+            self.assertEqual(missing["mode"], "full")
+            self.assertIn("affected-deps not found: tools/missing.py", missing["reason"])
+
+
 class AffectedWithoutGitTests(unittest.TestCase):
     def test_without_git_falls_back_to_full_with_reason(self):
         with tempfile.TemporaryDirectory() as work:

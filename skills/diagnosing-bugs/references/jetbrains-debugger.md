@@ -28,6 +28,8 @@ Provided by the Debugger MCP toolset plugin (bundled in IntelliJ IDEA):
 - A successful `xdebug_set_breakpoint` does not guarantee that `condition` or tracepoint output fires. Breakpoint error and tracepoint output events are currently reported only by JVM-based debuggers (Java, Kotlin, etc.).
 - For concurrency and flaky tests use `suspendPolicy: THREAD`, then collect the stack trace and evaluated values per thread; repeat until the race reproduces.
 - For method/interface/exception breakpoints and dependency-style conditions, use the IDE debugger capabilities directly; if a tool is unavailable, say so instead of replacing evidence with a guess.
+- UI-only debugger features are NOT exposed through MCP tools: `trace stream chain` (stream debugging), `hot swap`, and UI «calculate and log». Use log points as the MCP equivalent of «calculate and log»; do not promise UI-only features to the agent.
+- The debugger is a window into runtime capabilities that are also reachable through a protocol/API, not only through the IDE window; a debugger can be driven without an IDE window when the host exposes the tools.
 
 ## Ownership and cleanup
 - The `owner` field separates agent breakpoints (`owner=agent`) from the user's (`owner=user`). Remove only breakpoints you created; never delete the user's breakpoints.

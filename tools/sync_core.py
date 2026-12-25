@@ -733,7 +733,7 @@ def _build_fetcher(args):
         for candidate in (str(Path.cwd()), str(ROOT), str(ROOT / "tools")):
             if candidate not in sys.path:
                 sys.path.insert(0, candidate)
-        module = importlib.import_module(module_name)
+        module = importlib.import_module(module_name)  # affected-ignore: CLI-provided fetcher module
         function = getattr(module, function_name)
         if not callable(function):
             raise ValueError(f"fetcher is not callable: {args.fetcher}")

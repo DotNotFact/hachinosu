@@ -36,6 +36,8 @@ UNKNOWN = object()
 NESTED_CALL = re.compile(
     r"(?:runpy\.run_path|spec_from_file_location)\s*\([^)]*?['\"]([^'\"]+\.py)['\"]"
 )
+DECLARED_DEPS = re.compile(r"^\s*#\s*affected-deps:\s*(.+)$")
+IGNORE_CALL = re.compile(r"#\s*affected-ignore\b")
 
 
 def _call_name(node):
@@ -143,6 +145,8 @@ class _FileScan:
         self.path = path
         self.rel = path.relative_to(root).as_posix()
         self.deps = set()
+        self.declared_deps = set()
+        self.ignored_lines = set()
         self.unresolved = []
         self.imports = []
         self.sys_paths = []
@@ -308,6 +312,8 @@ class _FileScan:
         if isinstance(value, str):
             self.handle_resolved_path(value)
             return
+        if self.declared_deps:
+            return
         constants = [child.value for child in ast.walk(arg)
                       if isinstance(child, ast.Constant) and isinstance(child.value, str)]
         if any("tools" in item.lower() or "scripts" in item.lower() for item in constants):
@@ -339,7 +345,7 @@ class _FileScan:
             value = self.eval_path(arg, env) if arg is not None else UNKNOWN
             if isinstance(value, str):
                 self.imports.append((value, [], 0))
-            else:
+            elif call.lineno not in self.ignored_lines:
                 self.add_unresolved(f"dynamic import in {self.rel}")
         elif name in ("sys.path.insert", "sys.path.append"):
             if name == "sys.path.insert":
@@ -370,6 +376,20 @@ class _FileScan:
                     rel = self.local_relative(match.group(1))
                     if rel is not None and (self.root / rel).is_file():
                         self.deps.add(rel)
+
+    def scan_declared_deps(self, source):
+        """Explicit `# affected-deps: tools/a.py tools/b.py` for dynamic loaders."""
+        for line in source.splitlines():
+            match = DECLARED_DEPS.search(line)
+            if not match:
+                continue
+            for token in match.group(1).split():
+                rel = self.local_relative(token)
+                if rel is None or not (self.root / rel).is_file():
+                    self.add_unresolved(f"affected-deps not found: {token} in {self.rel}")
+                else:
+                    self.deps.add(rel)
+                    self.declared_deps.add(rel)
 
     def walk_block(self, statements, env):
         for stmt in statements:
@@ -450,6 +470,9 @@ class _FileScan:
             self.add_unresolved(f"cannot parse {self.rel}: {type(exc).__name__}")
             return self
         self.scan_nested_strings(tree)
+        self.scan_declared_deps(source)
+        self.ignored_lines = {number for number, line in enumerate(source.splitlines(), 1)
+                               if IGNORE_CALL.search(line)}
         self.walk_block(tree.body, {"__file__": str(self.path)})
         return self
 

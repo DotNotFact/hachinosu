@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -949,6 +949,435 @@ class ReviewFixesTests(unittest.TestCase):
         self.assertEqual(runner.call_count, 2)
         for call in runner.call_args_list:
             self.assertTrue(call.kwargs.get("creationflags", 0) & subprocess.CREATE_NO_WINDOW)
+
+
+class LoopConfigIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.local = self.base / "local"
+        self.local.mkdir(parents=True)
+        self.state = self.base / "state" / "tasks" / "perpetual"
+        self.state.mkdir(parents=True)
+        self.rounds = self.state / "perpetual-rounds.jsonl"
+        self.heartbeat = self.local / "perpetual-heartbeat.json"
+        self.stopfile = self.local / "perpetual.stop"
+        self.dashboard = self.local / "perpetual-quality.html"
+        self.default_config = self.state / "loop.json"
+        self.loop_dir = self.state / "loop"
+
+    def write_config(self, data, path=None):
+        target = Path(path) if path is not None else self.default_config
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return target
+
+    def stack(self, stack):
+        stack.enter_context(mock.patch.object(perpetual, "ROUNDS", self.rounds))
+        stack.enter_context(mock.patch.object(perpetual, "LOCAL", self.local))
+        stack.enter_context(mock.patch.object(perpetual, "HEARTBEAT", self.heartbeat))
+        stack.enter_context(mock.patch.object(perpetual, "STOPFILE", self.stopfile))
+        stack.enter_context(mock.patch.object(perpetual, "DASHBOARD", self.dashboard))
+        stack.enter_context(mock.patch.object(perpetual, "LOOP_CONFIG", self.default_config))
+        stack.enter_context(mock.patch.object(perpetual, "pick_model", return_value="mistral5"))
+        return stack
+
+    @staticmethod
+    def round_record(round_no, lane, gate="ok", findings=None, usage_known=False,
+                      tokens_in=0, tokens_out=0, elapsed_ms=10, new_findings=None):
+        count = len(findings or []) if new_findings is None else new_findings
+        return {
+            "round": round_no, "lane": lane, "gate": gate,
+            "outcome": "continue" if gate == "ok" else "blocked",
+            "elapsed_ms": elapsed_ms, "findings": findings or [],
+            "new_findings": count, "model": "tier0",
+            "tokens_in": tokens_in, "tokens_out": tokens_out,
+            "usage_known": usage_known,
+        }
+
+    def test_default_loop_json_limits_rounds_and_records_autonomy(self):
+        self.write_config({
+            "autonomy_level": "bounded",
+            "stop_rules": {"max_rounds": 2},
+        })
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append((round_no, lane))
+            return self.round_record(round_no, lane, new_findings=1)
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        self.assertEqual([round_no for round_no, _ in calls], [1, 2])
+        self.assertIn("max_rounds", out.getvalue())
+        hb = json.loads(self.heartbeat.read_text(encoding="utf-8"))
+        self.assertEqual(hb["state"], "stopped")
+        self.assertEqual(hb["reason"], "max_rounds")
+        snapshot = json.loads((self.loop_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["autonomy_level"], "bounded")
+        self.assertEqual(snapshot["config"]["stop_rules"]["max_rounds"], 2)
+        status = perpetual.loop_control.LoopControl(self.loop_dir).status()
+        self.assertEqual(status["status"], "ACCEPTED")
+
+    def test_explicit_loop_config_and_persistence_rounds_are_used_and_restored(self):
+        custom_rounds = self.state / "custom-rounds.jsonl"
+        custom_journal = self.base / "custom-loop"
+        config_path = self.write_config({
+            "autonomy_level": "autonomous",
+            "persistence": {
+                "rounds": str(custom_rounds),
+                "journal": str(custom_journal),
+            },
+            "stop_rules": {"max_rounds": 1},
+        }, self.base / "custom.json")
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(round_no, lane, new_findings=1)
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0,
+                                loop_config=str(config_path))
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = perpetual.cmd_run(args)
+            rounds_after = perpetual.ROUNDS
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1])
+        self.assertEqual(rounds_after, self.rounds)
+        self.assertTrue((custom_journal / "journal.jsonl").is_file())
+        snapshot = json.loads((custom_journal / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["path"], str(config_path))
+        self.assertEqual(snapshot["autonomy_level"], "autonomous")
+        self.assertEqual(snapshot["config"]["persistence"]["rounds"], str(custom_rounds))
+        self.assertFalse(self.loop_dir.exists())
+
+    def test_loop_control_blocks_after_repeated_failure_and_stops(self):
+        self.write_config({
+            "autonomy_level": "bounded",
+            "stop_rules": {"max_rounds": 5},
+        })
+        finding = {
+            "severity": "СУЩ", "claim": "same failure", "evidence": "same evidence",
+        }
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(round_no, lane, gate="fail", findings=[finding])
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [1, 2])
+        text = out.getvalue()
+        self.assertIn("loop control BLOCKED", text)
+        self.assertIn("repeated_failure_signature", text)
+        hb = json.loads(self.heartbeat.read_text(encoding="utf-8"))
+        self.assertEqual(hb["reason"], "loop_control:BLOCKED")
+        control = perpetual.loop_control.LoopControl(self.loop_dir)
+        status = control.status()
+        self.assertEqual(status["status"], "BLOCKED")
+        self.assertEqual(status["attempt"], 2)
+        self.assertIn("repeated_failure_signature", status["last"]["reason"])
+        records = [json.loads(line) for line in
+                   (self.loop_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        for record in records:
+            for field in ("attempt", "commit", "diff_sha256",
+                          "failure_signature", "status", "reason"):
+                self.assertIn(field, record)
+
+    def test_loop_control_blocks_at_three_distinct_failures(self):
+        self.write_config({
+            "stop_rules": {"max_rounds": 5},
+        })
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            finding = {"severity": "СУЩ", "claim": f"failure {round_no}",
+                       "evidence": "detail"}
+            return self.round_record(round_no, lane, gate="fail", findings=[finding])
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertIn("attempts_exhausted", out.getvalue())
+        self.assertEqual(
+            perpetual.loop_control.LoopControl(self.loop_dir).status()["status"],
+            "BLOCKED")
+
+    def test_stop_rules_max_tokens_and_max_wall_seconds(self):
+        self.write_config({"stop_rules": {"max_tokens": 100}})
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(
+                round_no, lane, new_findings=1, usage_known=True,
+                tokens_in=60, tokens_out=60)
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1])
+        self.assertIn("max_tokens", out.getvalue())
+        self.assertEqual(
+            json.loads(self.heartbeat.read_text(encoding="utf-8"))["reason"],
+            "max_tokens")
+
+        self.write_config({"stop_rules": {"max_wall_seconds": 1}})
+        calls.clear()
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(mock.patch.object(
+                perpetual.time, "monotonic", side_effect=[0.0, 0.1, 1.5]))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1])
+        self.assertIn("max_wall_seconds", out.getvalue())
+        self.assertEqual(
+            json.loads(self.heartbeat.read_text(encoding="utf-8"))["reason"],
+            "max_wall_seconds")
+
+    def test_stop_rules_max_empty_rounds(self):
+        self.write_config({"stop_rules": {"max_empty_rounds": 1}})
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(round_no, lane, new_findings=0)
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), len(perpetual.LANES))
+        self.assertIn("max_empty_rounds", out.getvalue())
+        self.assertEqual(
+            json.loads(self.heartbeat.read_text(encoding="utf-8"))["reason"],
+            "max_empty_rounds")
+
+    def test_without_loop_json_behavior_is_unchanged(self):
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(round_no, lane, new_findings=1)
+
+        args = SimpleNamespace(rounds=2, model="auto", delay=0, stop_after_empty=2)
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1, 2])
+        self.assertFalse(self.loop_dir.exists())
+        hb = json.loads(self.heartbeat.read_text(encoding="utf-8"))
+        self.assertNotIn("reason", hb)
+
+    def test_round_record_has_loop_metadata_only_with_loop_config(self):
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(
+                perpetual, "lane_claims", return_value=([], "ok")))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = perpetual.cmd_run(
+                SimpleNamespace(rounds=1, model="auto", delay=0, stop_after_empty=2))
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in
+                self.rounds.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("autonomy_level", rows[0])
+        self.assertNotIn("loop_control", rows[0])
+
+        self.write_config({
+            "autonomy_level": "autonomous",
+            "stop_rules": {"max_rounds": 1},
+        })
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(
+                perpetual, "lane_counts", return_value=([], "ok")))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = perpetual.cmd_run(
+                SimpleNamespace(rounds=0, model="auto", delay=0, stop_after_empty=0))
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in
+                self.rounds.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["autonomy_level"], "autonomous")
+        self.assertTrue(rows[1]["loop_control"])
+        self.assertEqual(rows[1]["lane"], "counts")
+        self.assertEqual(rows[1]["decision"], "stop")
+        self.assertEqual(rows[1]["stop_reason"], "max_rounds")
+        self.assertEqual(rows[1]["loop_status"], "ACCEPTED")
+
+    def test_round_record_persists_retry_and_stop_decisions_on_failure(self):
+        self.write_config({
+            "autonomy_level": "bounded",
+            "stop_rules": {"max_rounds": 2},
+        })
+        claims_finding = {"severity": "СУЩ", "claim": "claims problem",
+                           "evidence": "detail"}
+        counts_finding = {"severity": "СУЩ", "claim": "counts problem",
+                           "evidence": "detail"}
+        args = SimpleNamespace(model="auto", delay=0, stop_after_empty=0)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(
+                perpetual, "lane_claims", return_value=([claims_finding], "fail")))
+            stack.enter_context(mock.patch.object(
+                perpetual, "lane_counts", return_value=([counts_finding], "fail")))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in
+                self.rounds.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["lane"], "claims")
+        self.assertEqual(rows[0]["decision"], "retry")
+        self.assertEqual(rows[0]["loop_status"], "REPAIR")
+        self.assertEqual(rows[0]["autonomy_level"], "bounded")
+        self.assertEqual(rows[1]["lane"], "counts")
+        self.assertEqual(rows[1]["decision"], "stop")
+        self.assertEqual(rows[1]["stop_reason"], "max_rounds")
+        self.assertIn("max_rounds", out.getvalue())
+
+    def test_loop_control_flag_without_loop_json_enables_journal(self):
+        finding = {"severity": "КРИТ", "claim": "boom", "evidence": "same"}
+        calls = []
+
+        def fake_run_one(round_no, lane, model):
+            calls.append(round_no)
+            return self.round_record(round_no, lane, gate="fail", findings=[finding])
+
+        args = SimpleNamespace(rounds=0, model="auto", delay=0,
+                                stop_after_empty=0, loop_control=True)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            stack.enter_context(mock.patch.object(perpetual, "run_one", side_effect=fake_run_one))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [1, 2])
+        self.assertTrue((self.loop_dir / "journal.jsonl").is_file())
+        snapshot = json.loads((self.loop_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertFalse(snapshot["exists"])
+        self.assertEqual(snapshot["autonomy_level"], "review-only")
+
+    def test_invalid_loop_config_exits_2_before_model_or_rounds(self):
+        self.write_config({"stop_rules": {"max_rounds": -1}})
+        args = SimpleNamespace(rounds=2, model="auto", delay=0, stop_after_empty=1)
+        err = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            pick = stack.enter_context(mock.patch.object(perpetual, "pick_model"))
+            run = stack.enter_context(mock.patch.object(perpetual, "run_one"))
+            stack.enter_context(mock.patch.object(sys, "stderr", new=err))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 2)
+        self.assertIn("stop_rules.max_rounds", err.getvalue())
+        pick.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(self.loop_dir.exists())
+
+    def test_explicit_missing_loop_config_exits_2(self):
+        args = SimpleNamespace(rounds=1, model="auto", delay=0, stop_after_empty=0,
+                                loop_config=str(self.base / "missing.json"))
+        err = io.StringIO()
+        with ExitStack() as stack:
+            self.stack(stack)
+            pick = stack.enter_context(mock.patch.object(perpetual, "pick_model"))
+            run = stack.enter_context(mock.patch.object(perpetual, "run_one"))
+            stack.enter_context(mock.patch.object(sys, "stderr", new=err))
+            code = perpetual.cmd_run(args)
+        self.assertEqual(code, 2)
+        self.assertIn("loop config not found", err.getvalue())
+        pick.assert_not_called()
+        run.assert_not_called()
+
+    def test_daemon_forwards_loop_config_and_loop_control(self):
+        config_path = self.write_config({"autonomy_level": "bounded"})
+        pidfile = self.local / "perpetual.pid"
+        logfile = self.local / "perpetual.log"
+        args = SimpleNamespace(model="auto", delay=0.5, stop_after_empty=0,
+                                review_timeout=perpetual.REVIEW_TIMEOUT,
+                                loop_config=str(config_path), loop_control=True)
+        proc = mock.Mock(pid=4321)
+        out = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(perpetual, "PIDFILE", pidfile))
+            stack.enter_context(mock.patch.object(perpetual, "STOPFILE", self.stopfile))
+            stack.enter_context(mock.patch.object(perpetual, "LOGFILE", logfile))
+            stack.enter_context(mock.patch.object(perpetual, "LOOP_CONFIG", self.default_config))
+            stack.enter_context(mock.patch.object(perpetual, "DASHBOARD", self.dashboard))
+            popen = stack.enter_context(
+                mock.patch.object(perpetual.subprocess, "Popen", return_value=proc))
+            stack.enter_context(redirect_stdout(out))
+            code = perpetual.cmd_daemon(args)
+        self.assertEqual(code, 0)
+        argv = popen.call_args.args[0]
+        self.assertIn("--loop-config", argv)
+        self.assertEqual(argv[argv.index("--loop-config") + 1], str(config_path))
+        self.assertIn("--loop-control", argv)
+        self.assertEqual(pidfile.read_text(encoding="utf-8"), "4321")
+        self.assertIn("perpetual started pid=4321", out.getvalue())
+
+    def test_daemon_without_loop_config_keeps_child_argv(self):
+        pidfile = self.local / "perpetual.pid"
+        logfile = self.local / "perpetual.log"
+        args = SimpleNamespace(model="auto", delay=0.5, stop_after_empty=0,
+                                review_timeout=perpetual.REVIEW_TIMEOUT)
+        proc = mock.Mock(pid=4322)
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(perpetual, "PIDFILE", pidfile))
+            stack.enter_context(mock.patch.object(perpetual, "STOPFILE", self.stopfile))
+            stack.enter_context(mock.patch.object(perpetual, "LOGFILE", logfile))
+            stack.enter_context(mock.patch.object(perpetual, "LOOP_CONFIG", self.default_config))
+            popen = stack.enter_context(
+                mock.patch.object(perpetual.subprocess, "Popen", return_value=proc))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = perpetual.cmd_daemon(args)
+        self.assertEqual(code, 0)
+        argv = popen.call_args.args[0]
+        self.assertNotIn("--loop-config", argv)
+        self.assertNotIn("--loop-control", argv)
 
 
 if __name__ == "__main__":

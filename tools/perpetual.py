@@ -2,10 +2,16 @@
 
 Запуск:
   python tools/perpetual.py run --rounds 3          # пилот, в foreground
+  python tools/perpetual.py run --loop-config PATH # с конфигом Loop Engineering (loop.json)
   python tools/perpetual.py daemon                 # бесконечный цикл в фоне
   python tools/perpetual.py status                  # heartbeat/pid
   python tools/perpetual.py stop                    # стоп-файл + terminate
   python tools/perpetual.py dashboard               # перестроить local/perpetual-quality.html
+
+Конфиг Loop Engineering: state/tasks/perpetual/loop.json (по умолчанию, если
+файл есть) или --loop-config PATH; при наличии конфига или --loop-control
+подключается tools/loop_control.py (журнал попыток и остановка на
+BLOCKED/REJECTED/ERROR). Без файла и флага поведение прежнее.
 
 Правило: runner НЕ правит проект, НЕ коммитит, НЕ включает hachi loop.
 Пишет только local/ и state/tasks/perpetual/perpetual-rounds.jsonl.
@@ -13,6 +19,7 @@ Reviewer (Basalt /v1/chat/completions) — только чтение, JSON-от�
 валидируется; невалидный ответ = gate fail, а не «работает».
 """
 import argparse
+import hashlib
 import html
 import http.client
 import json
@@ -22,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +37,8 @@ _TOOLS = str(Path(__file__).resolve().parent)
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import loop_config
+import loop_control
 import model_registry
 import transcript_queue
 
@@ -38,12 +48,15 @@ STATE = ROOT / "state" / "tasks" / "perpetual"
 ROUNDS = STATE / "perpetual-rounds.jsonl"
 QUEUE = STATE / "transcript-claims.jsonl"
 TASK_GATE = STATE / "task-gate.jsonl"
+LOOP_CONFIG = STATE / "loop.json"
 HEARTBEAT = LOCAL / "perpetual-heartbeat.json"
 PIDFILE = LOCAL / "perpetual.pid"
 STOPFILE = LOCAL / "perpetual.stop"
 DASHBOARD = LOCAL / "perpetual-quality.html"
 LOGFILE = LOCAL / "perpetual.log"
 LANES = ("claims", "counts", "backlog", "transcripts", "queue", "reviewer")
+_ROUND_META = None
+_ROUND_HOOK = None
 EXTERNAL_FIRST = {"knowledge", "plans", "docs", "tasks", "external-pack", "reading", ".github", "archive"}
 
 
@@ -126,11 +139,36 @@ def append_round(rec):
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def heartbeat(state, round_no, lane, pid):
+def heartbeat(state, round_no, lane, pid, reason=""):
     LOCAL.mkdir(parents=True, exist_ok=True)
-    HEARTBEAT.write_text(json.dumps(
-        {"ts": now_iso(), "state": state, "round": round_no, "lane": lane, "pid": pid},
-        ensure_ascii=False), encoding="utf-8")
+    payload = {"ts": now_iso(), "state": state, "round": round_no, "lane": lane, "pid": pid}
+    if reason:
+        payload["reason"] = reason
+    HEARTBEAT.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+@contextmanager
+def _round_meta(meta):
+    """Attach loop metadata to the round record built inside run_one."""
+    global _ROUND_META
+    previous = _ROUND_META
+    _ROUND_META = meta
+    try:
+        yield
+    finally:
+        _ROUND_META = previous
+
+
+@contextmanager
+def _round_hook(hook):
+    """Let cmd_run enrich the round record before run_one appends it."""
+    global _ROUND_HOOK
+    previous = _ROUND_HOOK
+    _ROUND_HOOK = hook
+    try:
+        yield
+    finally:
+        _ROUND_HOOK = previous
 
 
 LIVE_WINDOW_SECONDS = 900
@@ -522,6 +560,10 @@ def run_one(round_no, lane, model, review_timeout=REVIEW_TIMEOUT):
            "usd": extra.get("usd"),
            "files_examined": [extra["file"]] if extra.get("file") else [],
            "tool_calls": extra.get("tool_calls", 3 if lane == "claims" else 0)}
+    if isinstance(_ROUND_META, dict):
+        rec.update(_ROUND_META)
+    if callable(_ROUND_HOOK):
+        _ROUND_HOOK(rec)
     append_round(rec)
     render_dashboard()
     tokens_text = (str(rec["tokens_in"] + rec["tokens_out"])
@@ -629,7 +671,7 @@ def _validate_run_options(args):
     if delay < 0:
         print("--delay must be >= 0", file=sys.stderr)
         return False
-    if stop_after_empty < 0:
+    if stop_after_empty is not None and stop_after_empty < 0:
         print("--stop-after-empty must be >= 0", file=sys.stderr)
         return False
     if review_timeout <= 0:
@@ -638,44 +680,390 @@ def _validate_run_options(args):
     return True
 
 
+def _load_loop_config(args):
+    """Return (config, config_path); an explicit missing path is an error."""
+    explicit = getattr(args, "loop_config", None)
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise ValueError(f"loop config not found: {path}")
+        return loop_config.load_config(path), path
+    if LOOP_CONFIG.is_file():
+        return loop_config.load_config(LOOP_CONFIG), LOOP_CONFIG
+    return loop_config.default_config(), None
+
+
+def _resolve_loop_path(value):
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _loop_dir_for(config):
+    journal = config["persistence"]["journal"]
+    if journal == loop_config.DEFAULT_CONFIG["persistence"]["journal"]:
+        return Path(ROUNDS).parent / "loop"
+    return _resolve_loop_path(journal)
+
+
+def _write_loop_config_snapshot(loop_dir, config, config_path):
+    directory = Path(loop_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    snapshot = {
+        "schema": loop_config.SCHEMA_VERSION,
+        "ts": now_iso(),
+        "path": str(config_path) if config_path is not None else None,
+        "exists": config_path is not None,
+        "autonomy_level": config["autonomy_level"],
+        "config": config,
+    }
+    target = directory / "config.json"
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=1) + "\n",
+                    encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _clean_text(value, limit):
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value or ""))
+    return text.strip()[:limit]
+
+
+def _failure_signature(rec):
+    findings = rec.get("findings") if isinstance(rec.get("findings"), list) else []
+    items = []
+    for finding in findings:
+        if isinstance(finding, dict):
+            items.append([
+                str(finding.get("severity", "")),
+                str(finding.get("claim", "")),
+                str(finding.get("evidence", "")),
+            ])
+    if not items:
+        items = [["gate", str(rec.get("gate", "fail"))]]
+    items.sort()
+    raw = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "sig-" + hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _round_failure_reason(rec, round_no, lane):
+    findings = rec.get("findings") if isinstance(rec.get("findings"), list) else []
+    first = ""
+    for finding in findings:
+        if isinstance(finding, dict) and str(finding.get("claim", "")).strip():
+            first = str(finding.get("claim")).strip()
+            break
+    text = (f"round {round_no} lane={lane} gate={rec.get('gate', 'fail')} "
+            f"findings={len(findings)}")
+    if first:
+        text += f": {first}"
+    return _clean_text(text, 500)
+
+
+def _archive_loop(control):
+    directory = Path(control.dir)
+    archive = directory / "archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    for name in (loop_control.JOURNAL_NAME, loop_control.STATE_NAME):
+        source = directory / name
+        if not source.exists():
+            continue
+        target = archive / f"{stamp}-{name}"
+        index = 1
+        while target.exists():
+            target = archive / f"{stamp}-{index}-{name}"
+            index += 1
+        os.replace(source, target)
+
+
+def _loop_begin_round(control, round_no, lane):
+    if not control.journal_path.exists():
+        control.init()
+    state = control.status()
+    if state["status"] in loop_control.HALTED_STATES:
+        return state
+    if state["status"] == "PASSED":
+        state = control.record(
+            "ACCEPTED",
+            reason=f"round {round_no}: previous loop passed (risk=low)")
+    if state["status"] == "ACCEPTED":
+        _archive_loop(control)
+        control.init()
+        state = control.status()
+    if state["status"] == "QUEUED":
+        state = control.record("RUNNING", reason=f"round {round_no} lane={lane}")
+    status = state["status"]
+    if status == "RUNNING":
+        state = control.record("VERIFYING", reason=f"round {round_no} lane={lane}")
+    elif status == "REPAIR":
+        state = control.record(
+            "VERIFYING", reason=f"round {round_no} lane={lane} repair")
+    return state
+
+
+def _loop_finish_round(control, rec, round_no, lane):
+    elapsed_ms = rec.get("elapsed_ms", 0)
+    seconds = (max(0.0, float(elapsed_ms)) / 1000.0
+               if isinstance(elapsed_ms, (int, float))
+               and not isinstance(elapsed_ms, bool) else 0.0)
+    tokens = 0
+    if rec.get("usage_known") is True:
+        tokens = (max(0, int(rec.get("tokens_in") or 0))
+                  + max(0, int(rec.get("tokens_out") or 0)))
+    if rec.get("gate") == "ok":
+        state = control.record(
+            "PASSED", reason=f"round {round_no} lane={lane} gate=ok",
+            seconds=seconds, tokens=tokens)
+        if state["status"] == "PASSED":
+            state = control.record(
+                "ACCEPTED",
+                reason=f"round {round_no} accepted (risk=low)",
+                seconds=0, tokens=0)
+        return state
+    return control.record(
+        "REPAIR", failure_signature=_failure_signature(rec),
+        reason=_round_failure_reason(rec, round_no, lane),
+        seconds=seconds, tokens=tokens)
+
+
+def _resolve_max_rounds(raw_rounds, cfg_rounds):
+    if raw_rounds is None:
+        return cfg_rounds if cfg_rounds is not None else 3
+    cli_limit = None if raw_rounds == 0 else raw_rounds
+    if cfg_rounds is None:
+        return cli_limit
+    if cli_limit is None:
+        return cfg_rounds
+    return min(cfg_rounds, cli_limit)
+
+
+def _resolve_max_empty(raw_empty, cfg_empty):
+    cfg_limit = cfg_empty if cfg_empty else None
+    if raw_empty is None:
+        return cfg_limit if cfg_limit is not None else 2
+    cli_limit = raw_empty if raw_empty else None
+    if cfg_limit is None:
+        return cli_limit if cli_limit is not None else 0
+    if cli_limit is None:
+        return cfg_limit
+    return min(cfg_limit, cli_limit)
+
+
 def cmd_run(args):
+    global ROUNDS
     if not _validate_run_options(args):
         return 2
+    try:
+        config, config_path = _load_loop_config(args)
+    except ValueError as exc:
+        print(f"loop config error: {exc}", file=sys.stderr)
+        return 2
+    loop_control_enabled = (config_path is not None
+                             or bool(getattr(args, "loop_control", False)))
+    original_rounds = ROUNDS
+    if (config_path is not None
+            and config["persistence"]["rounds"]
+            != loop_config.DEFAULT_CONFIG["persistence"]["rounds"]):
+        ROUNDS = _resolve_loop_path(config["persistence"]["rounds"])
+    try:
+        return _run_with_config(
+            args, config, config_path, loop_control_enabled)
+    finally:
+        ROUNDS = original_rounds
+
+
+def _run_with_config(args, config, config_path, loop_control_enabled):
     if STOPFILE.exists():
         STOPFILE.unlink()
+    stop_rules = config["stop_rules"]
+    cfg_rounds = stop_rules.get("max_rounds")
+    cfg_empty = stop_rules.get("max_empty_rounds")
+    cfg_wall = stop_rules.get("max_wall_seconds")
+    cfg_tokens = stop_rules.get("max_tokens")
+    max_rounds = _resolve_max_rounds(getattr(args, "rounds", None), cfg_rounds)
+    max_empty = _resolve_max_empty(
+        getattr(args, "stop_after_empty", None), cfg_empty)
+
+    control = None
+    if loop_control_enabled:
+        loop_dir = _loop_dir_for(config)
+        try:
+            control = loop_control.LoopControl(loop_dir, {"risk": "low"})
+            _write_loop_config_snapshot(loop_dir, config, config_path)
+        except (loop_control.LoopControlError, OSError, ValueError) as exc:
+            print(f"loop control error: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            return 2
+
     model = pick_model(args.model)
+    meta = None
+    if loop_control_enabled:
+        meta = {"autonomy_level": config["autonomy_level"]}
+        if control is not None:
+            meta["loop_control"] = True
     empty_streak = 0
     n = max((v for v in (_integer(r.get("round")) for r in read_rounds()) if v is not None), default=0)
     done = 0
     review_timeout = getattr(args, "review_timeout", REVIEW_TIMEOUT)
+    delay = getattr(args, "delay", 0)
+    started = time.monotonic()
+    total_tokens = 0
+    exit_code = 0
+    stop_reason = ""
+    should_break = False
+    hook_state = {"called": False}
+
+    def finish_round(rec):
+        nonlocal empty_streak, total_tokens, exit_code, stop_reason, should_break
+        hook_state["called"] = True
+        if meta:
+            for key, value in meta.items():
+                rec.setdefault(key, value)
+        if loop_control_enabled:
+            rec["decision"] = "retry"
+        empty_streak = empty_streak + 1 if rec.get("new_findings") == 0 else 0
+        if rec.get("usage_known") is True:
+            total_tokens += (max(0, int(rec.get("tokens_in") or 0))
+                              + max(0, int(rec.get("tokens_out") or 0)))
+        if control is not None:
+            try:
+                state = _loop_finish_round(control, rec, n, lane)
+            except (loop_control.LoopControlError,
+                    loop_control.TransitionRefused) as exc:
+                print(f"loop control error: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+                exit_code = 2
+                stop_reason = "loop_control_error"
+                rec["decision"] = "stop"
+                rec["stop_reason"] = stop_reason
+                should_break = True
+                return
+            rec["loop_status"] = state["status"]
+            rec["loop_reason"] = state["last"]["reason"]
+            if state["status"] in loop_control.HALTED_STATES:
+                reason = state["last"]["reason"]
+                print(f"stopping: loop control {state['status']}: {reason}",
+                      flush=True)
+                exit_code = 1
+                stop_reason = f"loop_control:{state['status']}"
+                rec["decision"] = "escalate"
+                rec["stop_reason"] = stop_reason
+                should_break = True
+                return
+        # Полные циклы и пустые раунды считаются от начала запуска,
+        # а не от абсолютного номера раунда в журнале.
+        if max_empty and done >= len(LANES) and empty_streak >= max_empty:
+            if cfg_empty:
+                print(f"stopping: max_empty_rounds={cfg_empty} reached "
+                      f"({empty_streak} empty rounds after full cycle)",
+                      flush=True)
+                stop_reason = "max_empty_rounds"
+            else:
+                print(f"stopping: {empty_streak} empty rounds after full cycle",
+                      flush=True)
+                stop_reason = "stop_after_empty"
+            rec["decision"] = "stop"
+            rec["stop_reason"] = stop_reason
+            should_break = True
+            return
+        if cfg_wall is not None:
+            elapsed = time.monotonic() - started
+            if elapsed >= cfg_wall:
+                print(f"stopping: max_wall_seconds reached "
+                      f"({elapsed:.3f}s >= {cfg_wall:g}s)", flush=True)
+                stop_reason = "max_wall_seconds"
+                rec["decision"] = "stop"
+                rec["stop_reason"] = stop_reason
+                should_break = True
+                return
+        if cfg_tokens is not None and total_tokens >= cfg_tokens:
+            print(f"stopping: max_tokens reached "
+                  f"({total_tokens} >= {cfg_tokens})", flush=True)
+            stop_reason = "max_tokens"
+            rec["decision"] = "stop"
+            rec["stop_reason"] = stop_reason
+            should_break = True
+            return
+        if max_rounds is not None and done >= max_rounds:
+            if cfg_rounds is not None:
+                print(f"stopping: max_rounds reached ({max_rounds})", flush=True)
+                stop_reason = "max_rounds"
+                rec["decision"] = "stop"
+                rec["stop_reason"] = stop_reason
+            should_break = True
+            return
+
     while True:
         if STOPFILE.exists():
             print("stop file seen, stopping", flush=True)
+            stop_reason = "stop_file"
             break
-        if args.rounds and done >= args.rounds:
+        if max_rounds is not None and done >= max_rounds:
+            if cfg_rounds is not None:
+                print(f"stopping: max_rounds reached ({max_rounds})", flush=True)
+                stop_reason = "max_rounds"
+            break
+        if cfg_wall is not None:
+            elapsed = time.monotonic() - started
+            if elapsed >= cfg_wall:
+                print(f"stopping: max_wall_seconds reached "
+                      f"({elapsed:.3f}s >= {cfg_wall:g}s)", flush=True)
+                stop_reason = "max_wall_seconds"
+                break
+        if cfg_tokens is not None and total_tokens >= cfg_tokens:
+            print(f"stopping: max_tokens reached "
+                  f"({total_tokens} >= {cfg_tokens})", flush=True)
+            stop_reason = "max_tokens"
             break
         lane = LANES[n % len(LANES)]
-        n += 1
+        round_no = n + 1
+        if control is not None:
+            try:
+                state = _loop_begin_round(control, round_no, lane)
+            except (loop_control.LoopControlError,
+                    loop_control.TransitionRefused) as exc:
+                print(f"loop control error: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+                exit_code = 2
+                stop_reason = "loop_control_error"
+                break
+            if state["status"] in loop_control.HALTED_STATES:
+                reason = state["last"]["reason"]
+                print(f"stopping: loop control {state['status']}: {reason}",
+                      flush=True)
+                exit_code = 1
+                stop_reason = f"loop_control:{state['status']}"
+                break
+        n = round_no
         done += 1
-        if review_timeout == REVIEW_TIMEOUT:
-            rec = run_one(n, lane, model)
-        else:
-            rec = run_one(n, lane, model, review_timeout=review_timeout)
-        empty_streak = empty_streak + 1 if rec["new_findings"] == 0 else 0
-        # Полные циклы и пустые раунды считаются от начала запуска,
-        # а не от абсолютного номера раунда в журнале.
-        if args.stop_after_empty and done >= len(LANES) and empty_streak >= args.stop_after_empty:
-            print(f"stopping: {empty_streak} empty rounds after full cycle", flush=True)
+        hook_state["called"] = False
+        with _round_meta(meta), _round_hook(
+                finish_round if loop_control_enabled else None):
+            if review_timeout == REVIEW_TIMEOUT:
+                rec = run_one(n, lane, model)
+            else:
+                rec = run_one(n, lane, model, review_timeout=review_timeout)
+        if not hook_state["called"]:
+            finish_round(rec)
+        if should_break:
             break
-        if args.delay:
-            time.sleep(args.delay)
-    heartbeat("stopped", n, "—", os.getpid())
+        if delay:
+            time.sleep(delay)
+    if loop_control_enabled and stop_reason:
+        heartbeat("stopped", n, "—", os.getpid(), reason=stop_reason)
+    else:
+        heartbeat("stopped", n, "—", os.getpid())
     render_dashboard()
-    return 0
+    return exit_code
 
 
 def cmd_daemon(args):
     if not _validate_run_options(args):
+        return 2
+    try:
+        _load_loop_config(args)
+    except ValueError as exc:
+        print(f"loop config error: {exc}", file=sys.stderr)
         return 2
     if PIDFILE.exists():
         pid = None
@@ -691,11 +1079,17 @@ def cmd_daemon(args):
         STOPFILE.unlink()
     log = LOGFILE.open("ab")
     review_timeout = getattr(args, "review_timeout", REVIEW_TIMEOUT)
+    stop_after_empty = getattr(args, "stop_after_empty", 0)
+    argv = [sys.executable, str(Path(__file__).resolve()), "run", "--rounds", "0",
+            "--model", args.model, "--delay", str(args.delay),
+            "--stop-after-empty", str(0 if stop_after_empty is None else stop_after_empty),
+            "--review-timeout", str(review_timeout)]
+    if getattr(args, "loop_config", None):
+        argv += ["--loop-config", str(args.loop_config)]
+    if getattr(args, "loop_control", False):
+        argv += ["--loop-control"]
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "run", "--rounds", "0",
-         "--model", args.model, "--delay", str(args.delay),
-         "--stop-after-empty", str(args.stop_after_empty),
-         "--review-timeout", str(review_timeout)],
+        argv,
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     log.close()
@@ -1474,12 +1868,21 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--rounds", type=int, default=3)
+    r.add_argument("--rounds", type=int, default=None,
+                   help="лимит раундов: 0 = без лимита, не задан = 3 "
+                        "(или stop_rules.max_rounds из loop.json)")
     r.add_argument("--model", default="auto")
     r.add_argument("--delay", type=float, default=2.0)
-    r.add_argument("--stop-after-empty", type=int, default=2)
+    r.add_argument("--stop-after-empty", type=int, default=None,
+                   help="пустых раундов подряд после полного цикла: 0 = никогда, "
+                        "не задан = 2 (или stop_rules.max_empty_rounds)")
     r.add_argument("--review-timeout", type=float, default=REVIEW_TIMEOUT,
                    help=f"таймаут запроса reviewer, секунды (по умолчанию {REVIEW_TIMEOUT:g})")
+    r.add_argument("--loop-config", "--config", dest="loop_config",
+                   default=None, metavar="PATH",
+                   help="путь к loop.json (по умолчанию state/tasks/perpetual/loop.json, если есть)")
+    r.add_argument("--loop-control", action="store_true",
+                   help="включить tools/loop_control.py даже без loop.json")
     r.set_defaults(fn=cmd_run)
     d = sub.add_parser("daemon")
     d.add_argument("--model", default="auto")
@@ -1487,6 +1890,11 @@ def main():
     d.add_argument("--stop-after-empty", type=int, default=0, help="0 = никогда (до стоп-файла)")
     d.add_argument("--review-timeout", type=float, default=REVIEW_TIMEOUT,
                     help=f"таймаут запроса reviewer, секунды (по умолчанию {REVIEW_TIMEOUT:g})")
+    d.add_argument("--loop-config", "--config", dest="loop_config",
+                   default=None, metavar="PATH",
+                   help="путь к loop.json (передаётся дочернему run)")
+    d.add_argument("--loop-control", action="store_true",
+                   help="включить tools/loop_control.py в дочернем run")
     d.set_defaults(fn=cmd_daemon)
     sub.add_parser("stop").set_defaults(fn=lambda a: cmd_stop())
     sub.add_parser("status").set_defaults(fn=lambda a: cmd_status())

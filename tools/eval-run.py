@@ -27,6 +27,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+_TOOLS = str(Path(__file__).resolve().parent)
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import event_log
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "skills"
 RESULTS = ROOT / "evals" / "coding-agent" / "results"
@@ -34,6 +40,7 @@ STATS = ROOT / "evals" / "coding-agent" / "STATS.md"
 TRACES = ROOT / "state" / "traces"
 
 CASE_RE = re.compile(r"^###\s+Кейс\s+(\d+)\s*:\s*(.+)$")
+SKILL_LOADED_RE = re.compile(r"^(?:\.agents/skills|skills)/([\w-]+)/SKILL\.md$")
 
 
 def parse_cases(text):
@@ -383,7 +390,7 @@ def format_resources(tokens=None, cache=None, usd=None, elapsed_ms=None):
 
 
 def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome, files_loaded=None,
-                  cache=None, cache_hit_ratio=None, usd=None):
+                  cache=None, cache_hit_ratio=None, usd=None, skill_hashes=None):
     # files_loaded — факт: что лежало в песочнице. skills_loaded НЕ пишем:
     # наличие SKILL.md не доказывает, что модель его прочитала.
     rec = {
@@ -406,7 +413,37 @@ def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome, files
         rec["cache_hit_ratio"] = cache_hit_ratio
     if usd is not None:
         rec["usd"] = usd
+    if skill_hashes is not None:
+        rec["skill_hashes"] = skill_hashes
     return rec
+
+
+def run_end_event(run_id, skill, trace, skill_hashes=None, error=None):
+    """Build a validated-by-event_log run_end event from a trace record."""
+    status = "ok" if trace["outcome"] == "done" else (
+        "error" if trace["outcome"] == "blocked" else "fail")
+    event = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "event": "run_end",
+        "run_id": run_id,
+        "status": status,
+        "model": trace["model"],
+        "tokens_in": trace["tokens_in"],
+        "tokens_out": trace["tokens_out"],
+        "usd": trace.get("usd"),
+        "skill": skill,
+    }
+    for field in ("cache_read_tokens", "cache_write_tokens", "elapsed_ms"):
+        if field in trace and trace[field] is not None:
+            target = "latency_ms" if field == "elapsed_ms" else field
+            event[target] = trace[field]
+    if skill_hashes:
+        key = f"skills/{skill}/SKILL.md"
+        if key in skill_hashes:
+            event["skill_sha256"] = skill_hashes[key]
+    if error:
+        event["error"] = error
+    return event
 
 
 def render_plan(skill, cases, model, judge, run, timeout):
@@ -438,6 +475,41 @@ def _linked(p):
 
 def plain_file(path):
     return path.is_file() and not _linked(path)
+
+
+def skill_hash_report(files_loaded, skills_root=None):
+    """Return (hashes, missing) for SKILL.md files actually listed in files_loaded.
+
+    Keys are 'skills/<name>/SKILL.md'; values are SHA-256 of the file bytes.
+    A missing file is skipped and reported in missing - never given a fake hash.
+    """
+    root = Path(skills_root) if skills_root is not None else SKILLS
+    hashes = {}
+    missing = []
+    for entry in files_loaded or []:
+        if not isinstance(entry, str):
+            continue
+        match = SKILL_LOADED_RE.match(entry.replace("\\", "/"))
+        if not match:
+            continue
+        name = match.group(1)
+        key = f"skills/{name}/SKILL.md"
+        path = root / name / "SKILL.md"
+        if not plain_file(path):
+            missing.append(key)
+            continue
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            missing.append(key)
+            continue
+        hashes[key] = digest
+    return hashes, missing
+
+
+def skill_hashes(files_loaded, skills_root=None):
+    """Return {'skills/<name>/SKILL.md': '<sha256>'} for loaded skills on disk."""
+    return skill_hash_report(files_loaded, skills_root)[0]
 
 
 def input_digest(sandbox, case, timeout):
@@ -533,7 +605,7 @@ def _json_objects(raw):
                     try:
                         yield json.loads(raw[match.start(): i + 1])
                     except json.JSONDecodeError:
-                        pass
+                        break
                     break
 
 
@@ -599,6 +671,8 @@ def main(argv):
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--event-log", default=None,
+                    help="путь к JSONL журналу событий; по умолчанию не пишется")
     args = ap.parse_args(argv[1:])
 
     if args.run and not args.model:
@@ -639,6 +713,7 @@ def main(argv):
     for index, case in enumerate(cases * args.repeat, 1):
         run_id = f"{batch}-{index}"
         sandbox, loaded = make_sandbox(args.skill)
+        hashes, missing_hashes = skill_hash_report(loaded)
         try:
             fingerprint = input_digest(sandbox, case, args.timeout)
             stdout, stderr, code, elapsed, timed_out = run_opencode(case["prompt"], args.model, sandbox, args.timeout)
@@ -703,16 +778,25 @@ def main(argv):
             usd = usd + judge_usd if usd is not None and judge_usd is not None else None
         elapsed_ms = round(1000 * (elapsed + judge_elapsed))
         trace = trace_record(args.skill, case, args.model, tokens_in, tokens_out, gate, outcome,
-                              files_loaded=loaded, cache=cache_total)
+                              files_loaded=loaded, cache=cache_total, skill_hashes=hashes)
         trace["cache_hit_ratio"] = cache_ratio
         trace["usd"] = usd
         trace["elapsed_ms"] = elapsed_ms
         trace["usage_known"] = usage is not None and judge_usage is not None and not (timed_out or judge_to)
+        if missing_hashes:
+            trace["skill_hash_errors"] = missing_hashes
         if judge_usage:
             trace["tokens_in"] += judge_usage[0]
             trace["tokens_out"] += judge_usage[1]
         with trace_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(trace, ensure_ascii=False) + "\n")
+        if args.event_log:
+            event_error = None
+            if not exec_ok:
+                event_error = "timeout" if timed_out else (stderr.strip()[:500] or f"exit {code}")
+            event_log.append_event(
+                args.event_log,
+                run_end_event(run_id, args.skill, trace, hashes, event_error))
         record = {
             "gate": gate,
             "outcome": outcome,
@@ -730,6 +814,8 @@ def main(argv):
             "timed_out": timed_out,
             "seconds": elapsed,
             "usage_known": usage is not None and not timed_out,
+            "skill_hashes": hashes,
+            "skill_hash_errors": missing_hashes,
             "cache_read_tokens": trace.get("cache_read_tokens"),
             "cache_write_tokens": trace.get("cache_write_tokens"),
             "cache_hit_ratio": cache_ratio,

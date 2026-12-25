@@ -80,6 +80,30 @@ class TraceCheckTest(unittest.TestCase):
             path = self.write(Path(td), [])
             self.assertEqual(run(path).returncode, 0)
 
+    def test_optional_skill_hashes_field(self):
+        with tempfile.TemporaryDirectory() as td:
+            good = dict(GOOD, skill_hashes={
+                "skills/repo-navigator/SKILL.md": "a" * 64,
+                "skills/claims-check/SKILL.md": "0123456789abcdef" * 4,
+            })
+            path = self.write(Path(td), [json.dumps(good)])
+            self.assertEqual(run(path).returncode, 0)
+            empty = dict(GOOD, skill_hashes={})
+            path = self.write(Path(td), [json.dumps(empty)])
+            self.assertEqual(run(path).returncode, 0)
+            bad_values = [
+                dict(GOOD, skill_hashes=["not", "dict"]),
+                dict(GOOD, skill_hashes={"skills/a/SKILL.md": "A" * 64}),
+                dict(GOOD, skill_hashes={"skills/a/SKILL.md": "a" * 63}),
+                dict(GOOD, skill_hashes={"skills/a/SKILL.md": "g" * 64}),
+                dict(GOOD, skill_hashes={"skills/a/SKILL.md": 1}),
+                dict(GOOD, skill_hashes={"": "a" * 64}),
+            ]
+            for bad in bad_values:
+                with self.subTest(bad=bad):
+                    path = self.write(Path(td), [json.dumps(bad)])
+                    self.assertEqual(run(path).returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

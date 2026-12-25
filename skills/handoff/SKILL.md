@@ -46,12 +46,31 @@ Verification guard: перед записью `done` проверь, что evid
 Субагенту передаётся только явный список: что включить и что исключить (секреты, лишние файлы, история). Неявное наследование прав или контекста родителя запрещено.
 
 ## Компакция
-- Порог, cut points и секции чекпойнта: `wiki\long-running.md` §Компакция-чекпойнт (единственная копия контракта).
+- Порог, cut points и секции чекпойнта: `wiki\long-running.md` §Компакция-чекпойнт (единственная копия контракта); два порога, usage anchor, `first_kept` и `handoff.json` — `wiki\context.md`.
 - Особое для handoff: Exact identifiers и Unverified переносить без потерь - это дрейфующая сводка теряет первым.
+
+## Структурированный `handoff.json` (HN-12)
+
+Машинная передача состояния - `tools/handoff.py`, схема `schema: 1`:
+
+```json
+{"schema": 1, "created_at": "2026-12-25T10:00:00Z", "goal": "...", "status": "in_progress",
+ "done": [], "in_progress": [], "next": [], "decisions": [], "constraints": [],
+ "exact_identifiers": [], "unverified": [], "files": [],
+ "budgets": {"working_budget": 32768, "hard_cap": 65536,
+              "output_reserve": 8192, "compact_at": 0.70},
+ "source_checkpoint": "state/checkpoints/run-1"}
+```
+
+- Бюджеты по умолчанию: 32768/65536/8192/0.70; проверка `0 < working_budget <= hard_cap`, `0 <= output_reserve < working_budget`, `0 < compact_at < 1`.
+- `files` и `source_checkpoint` - только относительные безопасные пути; запись атомарная.
+- CLI: `write` (аргументы или `--input` JSON), `read`, `validate`, `summarize` (Markdown для новой сессии), `--json`. Пример: `python tools/handoff.py write handoff.json --goal "..." --next "..." --json`; `python tools/handoff.py summarize handoff.json`.
+- С компакцией: `python tools/compaction.py checkpoint <session.json> <out> --root . --budgets handoff.json` (мягкий порог = `int(working_budget * compact_at)`, жёсткий = `hard_cap - output_reserve`).
+- Exact identifiers, Unverified и следующий шаг переноси без потерь.
 
 ## Правила
 - Не пересказывать разговор; только состояние.
 - Каждое «сделано» - с доказательством (команда, тест, `файл:строка`).
 - Неизвестное помечать, а не додумывать.
-- Заметку класть в `state\handoff-<дата>-<тема>.md` или в проект.
+- Заметку класть в `state\handoff-<дата>-<тема>.md`, `handoff.json` или в проект.
 - Не предполагай, что handoff-состояние совпадает с текущим: при чтении сверяй его с `git status` и файлами.

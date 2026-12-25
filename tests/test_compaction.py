@@ -427,6 +427,385 @@ class CompactionTest(unittest.TestCase):
                         self.assertIn(expected, proc.stderr)
                     self.assertFalse(output.exists())
 
+    def test_resolve_context_tokens_usage_anchor_and_fallbacks(self):
+        self.assertEqual(compaction.usage_tokens({"input_tokens": 100, "output_tokens": 20}), 120)
+        self.assertEqual(compaction.usage_tokens({"prompt_tokens": 100, "completion_tokens": 5}), 105)
+        self.assertEqual(compaction.usage_tokens({"total_tokens": 300}), 300)
+        self.assertEqual(compaction.usage_tokens({"tokens": {"input": 10, "output": 2}}), 12)
+        self.assertIsNone(compaction.usage_tokens({"input_tokens": True}))
+        self.assertIsNone(compaction.usage_tokens("bad"))
+        messages = [
+            {"role": "user", "content": "alpha"},
+            {"role": "assistant", "content": "beta"},
+            {"role": "user", "content": "gamma"},
+        ]
+        anchor = {"tokens": 500, "messages": 2, "captured_at": "2026-12-25T00:00:00Z"}
+        resolved = compaction.resolve_context_tokens(messages, anchor,
+                                                     now="2026-12-25T00:00:00Z")
+        self.assertEqual(resolved["source"], "usage")
+        self.assertEqual(resolved["tokens"],
+                         500 + compaction.estimate_tokens(str(messages[2])))
+        self.assertEqual(resolved["anchor"]["messages"], 2)
+        self.assertEqual(len(resolved["anchor"]["prefix_sha256"]), 64)
+        self.assertIsNone(resolved["stale_reason"])
+        estimate = compaction.estimate_messages_tokens(messages)
+        missing = compaction.resolve_context_tokens(messages)
+        self.assertEqual(missing["source"], "estimate")
+        self.assertEqual(missing["tokens"], estimate)
+        self.assertEqual(missing["tokens_estimate"], estimate)
+        self.assertEqual(missing["stale_reason"], "missing")
+        self.assertIsNone(missing["anchor"])
+        changed = [dict(messages[0], content="changed"), messages[1], messages[2]]
+        stale = compaction.resolve_context_tokens(changed, resolved["anchor"])
+        self.assertEqual(stale["source"], "estimate")
+        self.assertEqual(stale["tokens"], compaction.estimate_messages_tokens(changed))
+        self.assertEqual(stale["stale_reason"], "prefix")
+        self.assertIsNone(stale["anchor"])
+        short = compaction.resolve_context_tokens(messages[:1], resolved["anchor"])
+        self.assertEqual(short["source"], "estimate")
+        self.assertEqual(short["stale_reason"], "message_count")
+        expired = compaction.resolve_context_tokens(
+            messages, resolved["anchor"], max_age_s=60, now="2026-12-25T01:00:00Z")
+        self.assertEqual(expired["source"], "estimate")
+        self.assertEqual(expired["stale_reason"], "expired")
+        with self.assertRaises(ValueError):
+            compaction.resolve_context_tokens(messages, anchor, max_age_s=-1)
+        with self.assertRaises(ValueError):
+            compaction.normalize_usage_anchor({"input_tokens": 0})
+        with self.assertRaises(ValueError):
+            compaction.normalize_usage_anchor(True)
+
+    def test_soft_threshold_uses_usage_anchor_and_placeholder(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            payload = {"messages": [
+                {"type": "assistant", "content": [
+                    {"type": "tool", "id": "a", "name": "read",
+                     "state": {"status": "completed",
+                               "content": [{"type": "text", "text": "first output"}]}}]},
+                {"type": "assistant", "content": [
+                    {"type": "tool", "id": "b", "name": "read",
+                     "state": {"status": "completed",
+                               "content": [{"type": "text", "text": "second output"}]}}]},
+            ]}
+            normalized = compaction.normalize_messages(payload, include_text=True)
+            metadata = compaction.write_checkpoint_bytes(
+                json.dumps(payload).encode("utf-8"), root / "cp", root, budget=2000,
+                include_text=True, soft_threshold=100, edit_keep=1,
+                usage_anchor={"tokens": 5000, "messages": len(normalized)})
+            tail = [json.loads(line) for line in
+                    (root / "cp" / "tail.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+            contents = [row.get("content") for row in tail if row.get("role") == "tool"]
+            self.assertEqual(contents, ["[tool output omitted]", "second output"])
+            self.assertEqual(metadata["token_source"], "usage")
+            self.assertEqual(metadata["tokens"], 5000)
+            self.assertEqual(metadata["tokens_estimate"],
+                             compaction.estimate_messages_tokens(normalized))
+            self.assertEqual(metadata["soft_threshold"], 100)
+            self.assertEqual(metadata["tool_results_edited"], 1)
+            self.assertTrue(metadata["would_compact"])
+            self.assertEqual(metadata["first_kept"], metadata["cut"])
+            self.assertEqual(metadata["usage_anchor"]["messages"], len(normalized))
+            untouched = compaction.write_checkpoint_bytes(
+                json.dumps(payload).encode("utf-8"), root / "cp2", root, budget=2000,
+                include_text=True, soft_threshold=10**6, edit_keep=1,
+                usage_anchor={"tokens": 50, "messages": len(normalized)})
+            self.assertEqual(untouched["tool_results_edited"], 0)
+            self.assertEqual(untouched["token_source"], "usage")
+            tail2 = [json.loads(line) for line in
+                     (root / "cp2" / "tail.jsonl").read_text(encoding="utf-8").splitlines()
+                     if line.strip()]
+            self.assertEqual([row.get("content") for row in tail2 if row.get("role") == "tool"],
+                             ["first output", "second output"])
+
+    def test_hard_threshold_controls_compaction(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            payload = {"messages": [
+                {"role": "user", "content": "old " * 50},
+                {"role": "user", "content": "new " * 50},
+            ]}
+            below = compaction.write_checkpoint_bytes(
+                json.dumps(payload).encode("utf-8"), root / "below", root, budget=0,
+                include_text=True, hard_threshold=10**6,
+                usage_anchor={"tokens": 100, "messages": 2})
+            self.assertFalse(below["would_compact"])
+            self.assertEqual(below["cut"], 0)
+            self.assertEqual(below["tail_messages"], 2)
+            self.assertEqual(below["token_source"], "usage")
+            above = compaction.write_checkpoint_bytes(
+                json.dumps(payload).encode("utf-8"), root / "above", root, budget=0,
+                include_text=True, hard_threshold=100,
+                usage_anchor={"tokens": 200, "messages": 2})
+            self.assertTrue(above["would_compact"])
+            self.assertEqual(above["cut"], 2)
+            self.assertEqual(above["tail_messages"], 0)
+
+    def test_first_kept_prevents_old_messages_returning(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            old = [
+                {"role": "user", "content": "OLD-SECRET-1"},
+                {"role": "user", "content": "OLD-SECRET-2"},
+                {"role": "user", "content": "OLD-SECRET-3"},
+            ]
+            source = root / "session.json"
+            source.write_text(json.dumps(old), encoding="utf-8")
+            first = compaction.write_checkpoint(source, root / "cp1", root, budget=0,
+                                                 include_text=True)
+            self.assertEqual(first["first_kept"], 3)
+            self.assertEqual(first["cut"], 3)
+            second_messages = old + [{"role": "user", "content": "NEW-MESSAGE"}]
+            source.write_text(json.dumps(second_messages), encoding="utf-8")
+            second = compaction.write_checkpoint(
+                source, root / "cp2", root, budget=10**6, include_text=True,
+                resume=root / "cp1")
+            self.assertEqual(second["first_kept"], 3)
+            self.assertEqual(second["cut"], 3)
+            self.assertEqual(second["tail_messages"], 1)
+            tail = (root / "cp2" / "tail.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("OLD-SECRET", tail)
+            self.assertIn("NEW-MESSAGE", tail)
+            self.assertEqual(compaction.choose_cut(second_messages, 10**6, first_kept=2), 2)
+            built = compaction.build_checkpoint(second_messages, {}, root, budget=10**6,
+                                                 first_kept=2)
+            self.assertEqual(built["first_kept"], 2)
+            self.assertEqual(built["cut"], 2)
+            self.assertNotIn("OLD-SECRET-1", json.dumps(built["tail"]))
+            for invalid in (-1, True, 99):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        compaction.choose_cut(second_messages, 0, first_kept=invalid)
+            with self.assertRaises(ValueError):
+                compaction.build_checkpoint(
+                    [{"tool_calls": ["a"]}, {"tool_call_id": "a"}], {}, root,
+                    budget=0, first_kept=1)
+
+    def test_usage_anchor_survives_resume_with_new_messages(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            first_messages = [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "two"},
+            ]
+            source = root / "session.json"
+            source.write_text(json.dumps(first_messages), encoding="utf-8")
+            first = compaction.write_checkpoint(
+                source, root / "cp1", root, budget=2000,
+                usage_anchor={"tokens": 1000, "messages": 2})
+            self.assertEqual(first["token_source"], "usage")
+            self.assertEqual(first["tokens"], 1000)
+            self.assertIsNotNone(first["usage_anchor"])
+            self.assertEqual(len(first["usage_anchor"]["prefix_sha256"]), 64)
+            saved = json.loads(
+                (root / "cp1" / "checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["usage_anchor"], first["usage_anchor"])
+            self.assertEqual(saved["token_source"], "usage")
+            new_message = {"role": "user", "content": "three"}
+            source.write_text(json.dumps(first_messages + [new_message]), encoding="utf-8")
+            second = compaction.write_checkpoint(
+                source, root / "cp2", root, budget=2000, resume=root / "cp1")
+            self.assertEqual(second["token_source"], "usage")
+            self.assertEqual(
+                second["tokens"],
+                1000 + compaction.estimate_tokens(str(new_message)))
+            self.assertEqual(second["usage_anchor"]["messages"], 2)
+            self.assertEqual(second["resumed_from"], (root / "cp1").as_posix())
+            source.write_text(json.dumps([
+                {"role": "user", "content": "rewritten"},
+                first_messages[1],
+                new_message,
+            ]), encoding="utf-8")
+            third = compaction.write_checkpoint(
+                source, root / "cp3", root, budget=2000, resume=root / "cp1")
+            self.assertEqual(third["token_source"], "estimate")
+            self.assertEqual(third["usage_stale_reason"], "prefix")
+            self.assertIsNone(third["usage_anchor"])
+
+    def test_cli_soft_threshold_usage_anchor_and_resume(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            payload = {"messages": [
+                {"type": "assistant", "content": [
+                    {"type": "tool", "id": "a", "name": "read",
+                     "state": {"status": "completed",
+                               "content": [{"type": "text", "text": "first"}]}}]},
+                {"type": "assistant", "content": [
+                    {"type": "tool", "id": "b", "name": "read",
+                     "state": {"status": "completed",
+                               "content": [{"type": "text", "text": "second"}]}}]},
+            ]}
+            source = root / "session.json"
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(TOOL), "checkpoint",
+                 str(source), str(root / "cp1"), "--root", str(root), "--include-text",
+                 "--soft-threshold", "100", "--usage-anchor", "5000", "--edit-keep", "1"],
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=str(TOOL.parents[1]), check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            first = json.loads(proc.stdout)
+            self.assertEqual(first["token_source"], "usage")
+            self.assertEqual(first["tokens"], 5000)
+            self.assertEqual(first["tool_results_edited"], 1)
+            self.assertEqual(first["soft_threshold"], 100)
+            self.assertIsNone(first["hard_threshold"])
+            self.assertIsNotNone(first["usage_anchor"])
+            tail = [json.loads(line) for line in
+                    (root / "cp1" / "tail.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+            self.assertEqual([row.get("content") for row in tail if row.get("role") == "tool"],
+                             ["[tool output omitted]", "second"])
+            proc2 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(TOOL), "checkpoint",
+                 str(source), str(root / "cp2"), "--root", str(root), "--include-text",
+                 "--resume", str(root / "cp1"), "--budget", "0"],
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=str(TOOL.parents[1]), check=False)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            second = json.loads(proc2.stdout)
+            self.assertEqual(second["token_source"], "usage")
+            self.assertEqual(second["tokens"], 5000)
+            self.assertEqual(second["first_kept"], 4)
+            self.assertEqual(second["tail_messages"], 0)
+            extended = {"messages": payload["messages"] + [
+                {"type": "user", "text": "later message"}]}
+            source.write_text(json.dumps(extended), encoding="utf-8")
+            proc3 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(TOOL), "checkpoint",
+                 str(source), str(root / "cp3"), "--root", str(root), "--include-text",
+                 "--resume", str(root / "cp2"), "--budget", "1000000"],
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=str(TOOL.parents[1]), check=False)
+            self.assertEqual(proc3.returncode, 0, proc3.stderr)
+            third = json.loads(proc3.stdout)
+            self.assertEqual(third["first_kept"], 4)
+            self.assertEqual(third["cut"], 4)
+            self.assertEqual(third["tail_messages"], 1)
+            self.assertEqual(third["token_source"], "usage")
+            self.assertEqual(
+                third["tokens"],
+                5000 + compaction.estimate_tokens(
+                    str({"role": "user", "content": "later message"})))
+            tail3 = (root / "cp3" / "tail.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("second", tail3)
+            self.assertIn("later message", tail3)
+
+    def test_edit_context_hook_cli(self):
+        messages = [
+            {"role": "assistant", "tool_calls": [{"id": "a"}]},
+            {"role": "tool", "tool_call_id": "a", "content": "first output"},
+            {"role": "assistant", "tool_calls": [{"id": "b"}]},
+            {"role": "tool", "tool_call_id": "b", "content": "second output"},
+        ]
+        payload = {
+            "messages": messages,
+            "soft_threshold": 0,
+            "keep": 1,
+            "hard_threshold": 1000,
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(TOOL), "edit-context", "--json"],
+            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+            cwd=str(TOOL.parents[1]), check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["tokens"], 110)
+        self.assertEqual(result["token_source"], "usage")
+        self.assertEqual(result["tool_results_edited"], 1)
+        self.assertFalse(result["would_compact"])
+        self.assertEqual(result["action"], "edit")
+        self.assertEqual(len(result["messages"]), 4)
+        self.assertEqual([row.get("content") for row in result["messages"]
+                          if row.get("role") == "tool"],
+                         ["[tool output omitted]", "second output"])
+        proc2 = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(TOOL), "edit-context",
+             "--soft-threshold", "1000000", "--hard-threshold", "50"],
+            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+            cwd=str(TOOL.parents[1]), check=False)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        second = json.loads(proc2.stdout)
+        self.assertEqual(second["tool_results_edited"], 0)
+        self.assertTrue(second["would_compact"])
+        self.assertEqual(second["action"], "compact")
+        self.assertEqual(second["soft_threshold"], 1000000)
+        self.assertEqual(second["hard_threshold"], 50)
+        self.assertEqual(second["token_source"], "usage")
+        plain = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(TOOL), "edit-context",
+             "--soft-threshold", "1000000"],
+            input=json.dumps({"messages": messages}), capture_output=True, text=True,
+            encoding="utf-8", cwd=str(TOOL.parents[1]), check=False)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        plain_result = json.loads(plain.stdout)
+        self.assertEqual(plain_result["action"], "none")
+        self.assertEqual(plain_result["token_source"], "estimate")
+        self.assertEqual(plain_result["messages"], messages)
+        bad = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(TOOL), "edit-context"],
+            input="{broken", capture_output=True, text=True, encoding="utf-8",
+            cwd=str(TOOL.parents[1]), check=False)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stdout, "")
+        self.assertIn("compaction failed: JSONDecodeError", bad.stderr)
+        self.assertNotIn("Traceback", bad.stderr)
+        with self.assertRaises(ValueError):
+            compaction.edit_context({"messages": messages}, first_kept=3)
+        with self.assertRaises(ValueError):
+            compaction.edit_context({"messages": messages}, soft_threshold=-1)
+
+    def test_budget_thresholds_and_cli_budgets(self):
+        budgets = {
+            "working_budget": 32768,
+            "hard_cap": 65536,
+            "output_reserve": 8192,
+            "compact_at": 0.70,
+        }
+        expected = {"soft_threshold": 22937, "hard_threshold": 57344}
+        self.assertEqual(compaction.budget_thresholds(budgets), expected)
+        self.assertEqual(compaction.budget_thresholds({"budgets": budgets}), expected)
+        invalid = [
+            None,
+            [],
+            {"working_budget": 0},
+            {"working_budget": 10, "hard_cap": 5, "output_reserve": 1, "compact_at": 0.5},
+            {"working_budget": 10, "hard_cap": 20, "output_reserve": 10, "compact_at": 0.5},
+            {"working_budget": 10, "hard_cap": 20, "output_reserve": 1, "compact_at": 1},
+            {"working_budget": 10, "hard_cap": 20, "output_reserve": 1, "compact_at": True},
+        ]
+        for bad in invalid:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    compaction.budget_thresholds(bad)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "AGENTS.md").write_text("canon", encoding="utf-8")
+            source = root / "session.json"
+            source.write_text(json.dumps([{"role": "user", "content": "hi"}]),
+                               encoding="utf-8")
+            budgets_file = root / "handoff.json"
+            budgets_file.write_text(json.dumps({"budgets": budgets}), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(TOOL), "checkpoint",
+                 str(source), str(root / "cp"), "--root", str(root),
+                 "--budgets", str(budgets_file)],
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=str(TOOL.parents[1]), check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            metadata = json.loads(proc.stdout)
+            self.assertEqual(metadata["soft_threshold"], 22937)
+            self.assertEqual(metadata["hard_threshold"], 57344)
+            self.assertFalse(metadata["would_compact"])
+            self.assertEqual(metadata["tool_results_edited"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

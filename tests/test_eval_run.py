@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import tempfile
@@ -339,6 +340,122 @@ class EvalRunTest(unittest.TestCase):
             output = "\n".join(call.args[0] for call in printed.call_args_list
                                 if call.args and isinstance(call.args[0], str))
             self.assertRegex(output, r"tokens=10/2 cache=unknown usd=unknown elapsed_ms=1000")
+
+    def test_skill_hashes_bind_loaded_skill_file_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "skills"
+            (root / "demo").mkdir(parents=True)
+            data = b"skill guide bytes"
+            (root / "demo" / "SKILL.md").write_bytes(data)
+            expected = hashlib.sha256(data).hexdigest()
+            loaded = [".agents/skills/demo/SKILL.md", "tools/claims-check.py"]
+            hashes, missing = eval_run.skill_hash_report(loaded, skills_root=root)
+            self.assertEqual(hashes, {"skills/demo/SKILL.md": expected})
+            self.assertEqual(missing, [])
+            self.assertEqual(eval_run.skill_hashes(loaded, skills_root=root),
+                             {"skills/demo/SKILL.md": expected})
+            self.assertEqual(eval_run.skill_hashes(["skills/demo/SKILL.md"], skills_root=root),
+                             {"skills/demo/SKILL.md": expected})
+            (root / "demo" / "SKILL.md").write_bytes(b"changed")
+            self.assertEqual(eval_run.skill_hashes(loaded, skills_root=root),
+                             {"skills/demo/SKILL.md": hashlib.sha256(b"changed").hexdigest()})
+            empty_root = Path(temp) / "empty-skills"
+            empty_root.mkdir()
+            hashes, missing = eval_run.skill_hash_report(loaded, skills_root=empty_root)
+            self.assertEqual(hashes, {})
+            self.assertEqual(missing, ["skills/demo/SKILL.md"])
+
+    def test_trace_record_and_run_end_event_carry_skill_hashes(self):
+        hashes = {"skills/handoff/SKILL.md": "a" * 64}
+        rec = eval_run.trace_record("handoff", {"n": 1}, "opencode/x", 1, 2, "ok", "done",
+                                      skill_hashes=hashes)
+        self.assertEqual(rec["skill_hashes"], hashes)
+        self.assertNotIn("skill_hashes", eval_run.trace_record(
+            "handoff", {"n": 1}, "opencode/x", 1, 2, "ok", "done"))
+        trace = {
+            "model": "opencode/x", "tokens_in": 1, "tokens_out": 2,
+            "usd": None, "elapsed_ms": 250, "gate": "fail", "outcome": "blocked",
+        }
+        event = eval_run.run_end_event("r1", "handoff", trace, hashes,
+                                        error="timeout")
+        self.assertEqual(event["event"], "run_end")
+        self.assertEqual(event["status"], "error")
+        self.assertIsNone(event["usd"])
+        self.assertEqual(event["latency_ms"], 250)
+        self.assertEqual(event["skill_sha256"], "a" * 64)
+        self.assertEqual(event["error"], "timeout")
+        self.assertNotIn("cache_read_tokens", event)
+
+    def test_run_writes_skill_hashes_and_optional_event_log(self):
+        events = "\n".join([
+            '{"type":"text","part":{"type":"text","text":"answer"}}',
+            '{"type":"step_finish","part":{"id":"s1","tokens":'
+            '{"input":100,"output":5,"cache":{"read":100,"write":0}}}}',
+        ])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            guide = b"guide bytes v1"
+            (skill / "SKILL.md").write_bytes(guide)
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            event_log_path = root / "state" / "events.jsonl"
+            fake = mock.Mock(return_value=(events, "", 0, 1, False))
+            with mock.patch.multiple(eval_run, ROOT=root, SKILLS=root / "skills",
+                                      RESULTS=root / "results", TRACES=root / "traces",
+                                      STATS=root / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print"):
+                status = eval_run.main(["run", "demo", "--run", "--model",
+                                         "opencode/demo-free", "--max-cases", "1",
+                                         "--event-log", str(event_log_path)])
+            self.assertEqual(status, 0)
+            expected = hashlib.sha256(guide).hexdigest()
+            trace = json.loads(next((root / "traces").glob("*.jsonl")).read_text(encoding="utf-8"))
+            self.assertEqual(trace["skill_hashes"], {"skills/demo/SKILL.md": expected})
+            self.assertEqual(trace["usd"], 0.0)
+            record = json.loads(next((root / "results").glob("*/*.json")).read_text(encoding="utf-8"))
+            self.assertEqual(record["skill_hashes"], {"skills/demo/SKILL.md": expected})
+            self.assertEqual(record["skill_hash_errors"], [])
+            self.assertEqual(record["usd"], 0.0)
+            logged = [json.loads(line)
+                      for line in event_log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(logged), 1)
+            self.assertEqual(logged[0]["event"], "run_end")
+            self.assertEqual(logged[0]["run_id"], record["run_id"])
+            self.assertEqual(logged[0]["status"], "ok")
+            self.assertEqual(logged[0]["skill"], "demo")
+            self.assertEqual(logged[0]["skill_sha256"], expected)
+            self.assertEqual(logged[0]["tokens_in"], 100)
+            self.assertEqual(logged[0]["tokens_out"], 5)
+            self.assertEqual(logged[0]["usd"], 0.0)
+            self.assertEqual(logged[0]["latency_ms"], 1000)
+            self.assertEqual(logged[0]["cache_read_tokens"], 100)
+            self.assertEqual(logged[0]["cache_write_tokens"], 0)
+
+    def test_run_without_event_log_flag_writes_no_event_log(self):
+        events = "\n".join([
+            '{"type":"text","part":{"type":"text","text":"answer"}}',
+            '{"type":"step_finish","part":{"id":"s1","tokens":{"input":10,"output":2}}}',
+        ])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            fake = mock.Mock(return_value=(events, "", 0, 1, False))
+            with mock.patch.multiple(eval_run, ROOT=root, SKILLS=root / "skills",
+                                      RESULTS=root / "results", TRACES=root / "traces",
+                                      STATS=root / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print"):
+                status = eval_run.main(["run", "demo", "--run", "--model",
+                                         "agent", "--max-cases", "1"])
+            self.assertEqual(status, 0)
+            self.assertEqual(list(root.rglob("events.jsonl")), [])
+            trace = json.loads(next((root / "traces").glob("*.jsonl")).read_text(encoding="utf-8"))
+            self.assertEqual(trace["skill_hashes"],
+                             {"skills/demo/SKILL.md": hashlib.sha256(b"guide").hexdigest()})
+            self.assertIsNone(trace["usd"])
 
 
 if __name__ == "__main__":

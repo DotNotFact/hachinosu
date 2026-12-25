@@ -1,4 +1,11 @@
-# Hachinosu
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Hachinosu — DRAFT PLACEHOLDER" width="100%">
+</p>
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Пчела-капитан — DRAFT PLACEHOLDER" width="160">
+</p>
+
+# Hachinosu 蜂の巣
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Agent and rule evaluations](evals/contracts.json)
 
@@ -48,9 +55,13 @@ hachi init ../example-app
 ```powershell
 hachi help                 # полный список команд
 hachi verify               # гейт: ссылки, индекс, junction'ы, тесты, каталог evals, следы
+hachi verify --json        # то же, только JSON-отчёт в stdout
+hachi verify --affected    # только затронутые тесты (tools\affected.py) + дешёвые проверки
 hachi check --tier 0 --base HEAD --json  # tier runner из tiers.toml (affected-тесты)
 hachi test                 # unittest без зависимостей
 hachi context session.json  # /context-инспекция OpenCode export (--json, --write-transcript out)
+hachi skill verify --json  # skills.lock.json: lock/verify/approve/revoke/status (карантин по SHA-256)
+hachi task validate contract.json  # схемы task/evidence и pinned test gate (validate/evidence/run)
 hachi new my-store        # новый проект в projects/my-store
 hachi init <dir> [core|full|minimal]
 hachi pack [risks.json]    # план состава проекта без записи
@@ -64,6 +75,8 @@ hachi perpetual run --rounds 6 --delay 0
 hachi perpetual daemon     # фоновый цикл; остановить: hachi perpetual stop
 hachi perpetual dashboard  # local/perpetual-quality.html
 ```
+
+`hachi verify --json` печатает в stdout только JSON: `{schema: 1, mode: "full|affected", reason, changed_files: [...], checks: [{id, status: "ok|fail|skip", exit_code, elapsed_ms, detail}], summary: {ok, failed, skipped}}`. `--affected` выбирает тестовые модули через `tools\affected.py` (git diff + untracked); без git, без изменений или при неразрешённой зависимости выполняется полный прогон, причина — в `reason`. Текстовый вывод по умолчанию (`verify: OK` / `verify: FAIL (N)`) и коды выхода сохранены.
 
 `hachi agents console` только читает данные: не вызывает модели, не запускает агентов и не меняет проект. Он показывает счётчики perpetual-цикла, очередь claims, task gate, compaction checkpoints, Orca, настроенных агентов OpenCode, free-only каталог OpenRouter, локальные Basalt-модели и сессии OpenCode по всем папкам, если CLI отдаёт `/api/session`.
 

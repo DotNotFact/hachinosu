@@ -5,6 +5,17 @@
 
 Использование как библиотеки:
     from compaction import threshold, choose_cut, render_checkpoint
+
+CLI:
+    python tools\\compaction.py checkpoint <session.json> <out> --root . \\
+        [--soft-threshold N] [--hard-threshold N] [--usage-anchor VALUE] \\
+        [--usage-max-age SEC] [--first-kept N] [--resume PREV_DIR] [--budgets handoff.json]
+    python tools\\compaction.py hook --root . --input - --output <dir> [...]
+    python tools\\compaction.py edit-context [--json]  (JSON stdin -> JSON stdout)
+
+Два порога: мягкий заменяет старые tool-результаты плейсхолдером
+(`edit_tool_results`), жёсткий запускает компакцию (`would_compact`).
+Usage anchor и `first_kept` сохраняются в checkpoint.json и переживают `--resume`.
 """
 import argparse
 import hashlib
@@ -34,6 +45,174 @@ def threshold(window, reserve):
 
 def estimate_tokens(text):
     return max(1, len(text) // 4)
+
+
+def estimate_messages_tokens(messages):
+    if not isinstance(messages, list):
+        raise ValueError("expected messages")
+    return sum(estimate_tokens(str(message)) for message in messages)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _nonneg_int(value):
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def usage_tokens(usage):
+    """Token count from provider usage (input + output) or None."""
+    if not isinstance(usage, dict):
+        return None
+    nested = usage.get("tokens")
+    if isinstance(nested, dict):
+        return usage_tokens(nested)
+    for key in ("tokens", "total_tokens"):
+        if key in usage:
+            return _nonneg_int(usage[key])
+    input_value = None
+    for key in ("input_tokens", "prompt_tokens", "input"):
+        if key in usage:
+            input_value = _nonneg_int(usage[key])
+            if input_value is None:
+                return None
+            break
+    output_value = 0
+    for key in ("output_tokens", "completion_tokens", "output"):
+        if key in usage:
+            parsed = _nonneg_int(usage[key])
+            if parsed is None:
+                return None
+            output_value = parsed
+            break
+    if input_value is None:
+        return None
+    return input_value + output_value
+
+
+def _parse_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _messages_digest(messages):
+    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def normalize_usage_anchor(value, messages_count=None):
+    """Normalize a provider usage anchor: tokens, message boundary and prefix hash."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("invalid usage anchor")
+    if type(value) is int:
+        if value <= 0:
+            raise ValueError("invalid usage anchor")
+        anchor = {"tokens": value}
+    elif isinstance(value, dict):
+        tokens = usage_tokens(value)
+        if tokens is None or tokens <= 0:
+            raise ValueError("invalid usage anchor")
+        anchor = {"tokens": tokens}
+        count = value.get("messages", value.get("message_count"))
+        if count is not None:
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid usage anchor")
+            anchor["messages"] = count
+        captured = value.get("captured_at")
+        if captured is not None:
+            if _parse_timestamp(captured) is None:
+                raise ValueError("invalid usage anchor")
+            anchor["captured_at"] = captured
+        prefix = value.get("prefix_sha256")
+        if prefix is not None:
+            if not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{64}", prefix):
+                raise ValueError("invalid usage anchor")
+            anchor["prefix_sha256"] = prefix
+    else:
+        raise ValueError("invalid usage anchor")
+    if "messages" not in anchor and messages_count is not None:
+        if type(messages_count) is not int or messages_count < 0:
+            raise ValueError("invalid messages count")
+        anchor["messages"] = messages_count
+    if "captured_at" not in anchor:
+        anchor["captured_at"] = now_iso()
+    return anchor
+
+
+def resolve_context_tokens(messages, usage_anchor=None, max_age_s=None, now=None):
+    """Resolve context size from a fresh usage anchor plus estimate of new messages.
+    Falls back to estimate_tokens with an explicit source when absent or stale."""
+    if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
+        raise ValueError("expected messages")
+    if max_age_s is not None and (type(max_age_s) is not int or max_age_s < 0):
+        raise ValueError("invalid usage max age")
+    estimate = estimate_messages_tokens(messages)
+    result = {
+        "tokens": estimate,
+        "source": "estimate",
+        "tokens_estimate": estimate,
+        "anchor": None,
+        "stale_reason": None,
+    }
+    if usage_anchor is None:
+        result["stale_reason"] = "missing"
+        return result
+    anchor = normalize_usage_anchor(usage_anchor, len(messages))
+    count = anchor["messages"]
+    stale_reason = None
+    if count > len(messages):
+        stale_reason = "message_count"
+    elif "prefix_sha256" in anchor and anchor["prefix_sha256"] != _messages_digest(messages[:count]):
+        stale_reason = "prefix"
+    elif max_age_s is not None:
+        captured = _parse_timestamp(anchor.get("captured_at"))
+        if now is None:
+            current = datetime.now(timezone.utc)
+        elif isinstance(now, str):
+            current = _parse_timestamp(now)
+            if current is None:
+                raise ValueError("invalid now timestamp")
+        elif isinstance(now, datetime):
+            current = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        else:
+            raise ValueError("invalid now timestamp")
+        if captured is None:
+            stale_reason = "captured_at"
+        elif (current - captured).total_seconds() > max_age_s:
+            stale_reason = "expired"
+    if stale_reason is not None:
+        result["stale_reason"] = stale_reason
+        return result
+    anchor["prefix_sha256"] = _messages_digest(messages[:count])
+    result.update({
+        "tokens": anchor["tokens"] + estimate_messages_tokens(messages[count:]),
+        "source": "usage",
+        "anchor": anchor,
+    })
+    return result
+
+
+def _optional_threshold(value, name):
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"invalid {name}")
+    return value
 
 
 def _last_boundary(messages, limit):
@@ -70,29 +249,50 @@ def is_pair_boundary(messages, i):
     return 0 <= i <= len(messages) and _last_boundary(messages, i) == i
 
 
-def choose_cut(messages, budget):
-    """Индекс начала сохраняемого хвоста: копим с конца до бюджета, затем отступаем до границы."""
+def _first_kept_index(messages, first_kept):
+    if first_kept is None:
+        return None
+    if type(first_kept) is not int or first_kept < 0:
+        raise ValueError("invalid first_kept")
+    if first_kept > len(messages):
+        raise ValueError("invalid first_kept")
+    if _last_boundary(messages, first_kept) != first_kept:
+        raise ValueError("first_kept is not a pair boundary")
+    return first_kept
+
+
+def choose_cut(messages, budget, first_kept=None):
+    """Индекс начала сохраняемого хвоста: копим с конца до бюджета, затем отступаем до границы.
+    `first_kept` (firstKeptEntryId) не даёт вернуть сообщения, уже отрезанные прошлой компакцией."""
+    first = _first_kept_index(messages, first_kept)
     total, cut = 0, len(messages)
     for index in range(len(messages) - 1, -1, -1):
         total += estimate_tokens(str(messages[index]))
         if total > budget:
             break
         cut = index
-    return _last_boundary(messages, cut)
+    cut = _last_boundary(messages, cut)
+    if first is not None and cut < first:
+        cut = first
+    return cut
 
 
-def edit_tool_results(messages, trigger, keep, placeholder="[tool output omitted]"):
+def edit_tool_results(messages, trigger, keep, placeholder="[tool output omitted]", tokens=None):
     """Replace old tool results with a placeholder once the transcript exceeds trigger tokens.
     Keeps the last `keep` tool results and never removes messages, so tool call/result
-    pairs stay intact."""
+    pairs stay intact. `tokens` is an optional measured/anchored token count instead of
+    the local estimate."""
     if type(trigger) is not int or trigger < 0:
         raise ValueError("invalid trigger")
     if type(keep) is not int or keep < 0:
         raise ValueError("invalid keep")
     if not isinstance(placeholder, str) or not placeholder:
         raise ValueError("invalid placeholder")
+    if tokens is not None and (type(tokens) is not int or tokens < 0):
+        raise ValueError("invalid tokens")
     result = [dict(message) for message in messages]
-    if sum(estimate_tokens(str(message)) for message in result) <= trigger:
+    current = estimate_messages_tokens(result) if tokens is None else tokens
+    if current <= trigger:
         return result
     tool_indexes = [index for index, message in enumerate(result)
                      if message.get("role") == "tool"]
@@ -103,6 +303,138 @@ def edit_tool_results(messages, trigger, keep, placeholder="[tool output omitted
             result[index]["content_chars"] = len(str(content))
             result[index]["content"] = placeholder
     return result
+
+
+def budget_thresholds(budgets):
+    """Derive soft/hard thresholds from HN-12 context budgets."""
+    if isinstance(budgets, dict) and isinstance(budgets.get("budgets"), dict):
+        budgets = budgets["budgets"]
+    if not isinstance(budgets, dict):
+        raise ValueError("invalid budgets")
+    working = budgets.get("working_budget")
+    hard_cap = budgets.get("hard_cap")
+    reserve = budgets.get("output_reserve")
+    compact_at = budgets.get("compact_at")
+    for value in (working, hard_cap, reserve):
+        if type(value) is not int:
+            raise ValueError("invalid budgets")
+    if isinstance(compact_at, bool) or not isinstance(compact_at, (int, float)):
+        raise ValueError("invalid budgets")
+    if not (0 < working <= hard_cap):
+        raise ValueError("invalid budgets")
+    if not (0 <= reserve < working):
+        raise ValueError("invalid budgets")
+    if not (0 < compact_at < 1):
+        raise ValueError("invalid budgets")
+    return {
+        "soft_threshold": int(working * compact_at),
+        "hard_threshold": hard_cap - reserve,
+    }
+
+
+def parse_usage_anchor(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("invalid usage anchor")
+    if isinstance(value, (int, dict)):
+        return normalize_usage_anchor(value)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("invalid usage anchor")
+    text = value.strip()
+    if text.isdigit():
+        return normalize_usage_anchor(int(text))
+    if text.startswith("{"):
+        data = json.loads(text)
+    else:
+        candidate = Path(text)
+        if candidate.is_file():
+            data = json.loads(read_input_file(candidate).decode("utf-8-sig"))
+        else:
+            data = json.loads(text)
+    return normalize_usage_anchor(data)
+
+
+def load_budget_thresholds(path):
+    data = json.loads(read_input_file(path).decode("utf-8-sig"))
+    return budget_thresholds(data)
+
+
+def edit_context(payload, soft_threshold=None, hard_threshold=None, keep=None,
+                  placeholder=None, usage_anchor=None, max_age_s=None,
+                  first_kept=None, budgets=None):
+    """Pure before-model context editing hook: soft edits old tool results,
+    hard threshold signals that full compaction is needed. Returns JSON-ready dict."""
+    if isinstance(payload, dict):
+        raw_messages = payload.get("messages")
+        config = payload
+    elif isinstance(payload, list):
+        raw_messages = payload
+        config = {}
+    else:
+        raise ValueError("expected messages")
+    if raw_messages is None:
+        raise ValueError("expected messages")
+    if soft_threshold is None:
+        soft_threshold = config.get("soft_threshold", config.get("edit_trigger"))
+    if hard_threshold is None:
+        hard_threshold = config.get("hard_threshold")
+    if keep is None:
+        keep = config.get("keep", config.get("edit_keep", 0))
+    if placeholder is None:
+        placeholder = config.get("placeholder", "[tool output omitted]")
+    if first_kept is None:
+        first_kept = config.get("first_kept")
+    if usage_anchor is None:
+        usage_anchor = config.get("usage_anchor", config.get("usage"))
+    if max_age_s is None:
+        max_age_s = config.get("usage_max_age", config.get("max_age_s"))
+    if budgets is None and config.get("budgets") is not None:
+        budgets = config["budgets"]
+    if budgets is not None:
+        derived = budget_thresholds(budgets)
+        if soft_threshold is None:
+            soft_threshold = derived["soft_threshold"]
+        if hard_threshold is None:
+            hard_threshold = derived["hard_threshold"]
+    soft_threshold = _optional_threshold(soft_threshold, "soft threshold")
+    hard_threshold = _optional_threshold(hard_threshold, "hard threshold")
+    if type(keep) is not int or keep < 0:
+        raise ValueError("invalid keep")
+    if not isinstance(placeholder, str) or not placeholder:
+        raise ValueError("invalid placeholder")
+    messages = normalize_messages(raw_messages, include_text=True)
+    if first_kept is not None:
+        _first_kept_index(messages, first_kept)
+    usage = resolve_context_tokens(messages, usage_anchor, max_age_s=max_age_s)
+    tool_results_edited = 0
+    if soft_threshold is not None:
+        edited = edit_tool_results(messages, soft_threshold, keep, placeholder,
+                                    tokens=usage["tokens"])
+        tool_results_edited = sum(1 for before, after in zip(messages, edited)
+                                    if before != after)
+        messages = edited
+    would_compact = hard_threshold is not None and usage["tokens"] > hard_threshold
+    if would_compact:
+        action = "compact"
+    elif tool_results_edited:
+        action = "edit"
+    else:
+        action = "none"
+    return {
+        "messages": messages,
+        "tokens": usage["tokens"],
+        "token_source": usage["source"],
+        "tokens_estimate": usage["tokens_estimate"],
+        "usage_anchor": usage["anchor"],
+        "usage_stale_reason": usage["stale_reason"],
+        "soft_threshold": soft_threshold,
+        "hard_threshold": hard_threshold,
+        "first_kept": first_kept,
+        "tool_results_edited": tool_results_edited,
+        "would_compact": would_compact,
+        "action": action,
+    }
 
 
 def render_checkpoint(sections):
@@ -352,22 +684,50 @@ def _sections(value):
     return {name: value.get(name, "") for name in SECTIONS}
 
 
-def build_checkpoint(messages, sections, root, protected=None, budget=2000):
+def build_checkpoint(messages, sections, root, protected=None, budget=2000,
+                      first_kept=None, compact=True):
     if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
         raise ValueError("expected normalized messages")
     if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
         raise ValueError("invalid budget")
+    if not isinstance(compact, bool):
+        raise ValueError("invalid compact flag")
     snapshots = snapshot_protected(root, _resolve_protected(root, protected))
-    cut = choose_cut(messages, budget)
+    if compact:
+        cut = choose_cut(messages, budget, first_kept=first_kept)
+    else:
+        first = _first_kept_index(messages, first_kept)
+        cut = 0 if first is None else first
     checkpoint = {
         "schema": 1,
         "sections": _sections(sections),
         "protected": snapshots,
         "cut": cut,
+        "first_kept": cut,
         "tail": messages[cut:],
     }
     verify_protected(root, snapshots)
     return checkpoint
+
+
+def load_checkpoint_metadata(directory):
+    path = Path(directory)
+    if path.is_dir():
+        path = path / "checkpoint.json"
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid checkpoint metadata")
+    if data.get("schema") != 1:
+        raise ValueError("unsupported checkpoint schema")
+    return data
+
+
+def resume_state(directory):
+    metadata = load_checkpoint_metadata(directory)
+    first_kept = metadata.get("first_kept", metadata.get("cut"))
+    if type(first_kept) is not int or first_kept < 0:
+        raise ValueError("invalid checkpoint first_kept")
+    return {"first_kept": first_kept, "usage_anchor": metadata.get("usage_anchor")}
 
 
 PATH_TOKEN = re.compile(
@@ -404,36 +764,76 @@ def extract_identifiers(messages, root, limit=100):
 
 
 def write_checkpoint_bytes(raw, output_dir, root, protected=None, budget=2000,
-                            sections=None, include_text=False, edit_trigger=None, edit_keep=0):
+                            sections=None, include_text=False, edit_trigger=None, edit_keep=0,
+                            soft_threshold=None, hard_threshold=None, usage_anchor=None,
+                            usage_max_age=None, first_kept=None, resume=None):
     if not isinstance(raw, (bytes, bytearray)):
         raise ValueError("expected bytes")
     raw = bytes(raw)
     if len(raw) > MAX_INPUT_BYTES:
         raise ValueError("input too large")
+    soft_threshold = _optional_threshold(soft_threshold, "soft threshold")
+    hard_threshold = _optional_threshold(hard_threshold, "hard threshold")
+    if first_kept is not None and (type(first_kept) is not int or first_kept < 0):
+        raise ValueError("invalid first_kept")
+    resumed_from = None
+    if resume is not None:
+        previous = resume_state(resume)
+        resumed_from = Path(resume).as_posix()
+        if first_kept is None:
+            first_kept = previous["first_kept"]
+        else:
+            first_kept = max(first_kept, previous["first_kept"])
+        if usage_anchor is None:
+            usage_anchor = previous["usage_anchor"]
     data = json.loads(raw.decode("utf-8-sig"))
     full_messages = normalize_messages(data, include_text=True)
-    if edit_trigger is not None:
-        full_messages = edit_tool_results(full_messages, edit_trigger, edit_keep)
+    usage = resolve_context_tokens(full_messages, usage_anchor, max_age_s=usage_max_age)
+    tool_results_edited = 0
+    if soft_threshold is not None:
+        edited = edit_tool_results(full_messages, soft_threshold, edit_keep,
+                                    tokens=usage["tokens"])
+        tool_results_edited = sum(1 for before, after in zip(full_messages, edited)
+                                    if before != after)
+        full_messages = edited
+    elif edit_trigger is not None:
+        edited = edit_tool_results(full_messages, edit_trigger, edit_keep)
+        tool_results_edited = sum(1 for before, after in zip(full_messages, edited)
+                                    if before != after)
+        full_messages = edited
     messages = full_messages if include_text else [_redact(item, False) for item in full_messages]
     base_sections = _sections(sections)
     identifiers = extract_identifiers(full_messages, root)
     if not base_sections.get("Exact identifiers") and identifiers:
         base_sections["Exact identifiers"] = identifiers
-    checkpoint = build_checkpoint(messages, base_sections, root, protected, budget)
+    would_compact = hard_threshold is None or usage["tokens"] > hard_threshold
+    checkpoint = build_checkpoint(messages, base_sections, root, protected, budget,
+                                   first_kept=first_kept, compact=would_compact)
     output = Path(output_dir)
     if output.exists():
         raise ValueError("output already exists")
     output.mkdir(parents=True)
     metadata = {key: value for key, value in checkpoint.items() if key != "tail"}
     metadata.update({
-        "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created": now_iso(),
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "tail_file": "tail.jsonl",
         "include_text": include_text,
         "normalized_messages": len(messages),
         "tail_messages": len(checkpoint["tail"]),
         "extracted_identifiers": len(identifiers),
+        "tokens": usage["tokens"],
+        "token_source": usage["source"],
+        "tokens_estimate": usage["tokens_estimate"],
+        "usage_anchor": usage["anchor"],
+        "usage_stale_reason": usage["stale_reason"],
+        "soft_threshold": soft_threshold if soft_threshold is not None else edit_trigger,
+        "hard_threshold": hard_threshold,
+        "would_compact": would_compact,
+        "tool_results_edited": tool_results_edited,
     })
+    if resumed_from is not None:
+        metadata["resumed_from"] = resumed_from
     (output / "checkpoint.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=1), encoding="utf-8")
     (output / "tail.jsonl").write_text("".join(json.dumps(message, ensure_ascii=False) + "\n"
                                                 for message in checkpoint["tail"]), encoding="utf-8")
@@ -446,10 +846,15 @@ def write_checkpoint_bytes(raw, output_dir, root, protected=None, budget=2000,
 
 
 def write_checkpoint(input_path, output_dir, root, protected=None, budget=2000,
-                     sections=None, include_text=False, edit_trigger=None, edit_keep=0):
+                     sections=None, include_text=False, edit_trigger=None, edit_keep=0,
+                     soft_threshold=None, hard_threshold=None, usage_anchor=None,
+                     usage_max_age=None, first_kept=None, resume=None):
     raw = read_input_file(input_path)
     return write_checkpoint_bytes(raw, output_dir, root, protected,
-                                   budget, sections, include_text, edit_trigger, edit_keep)
+                                   budget, sections, include_text, edit_trigger, edit_keep,
+                                   soft_threshold=soft_threshold, hard_threshold=hard_threshold,
+                                   usage_anchor=usage_anchor, usage_max_age=usage_max_age,
+                                   first_kept=first_kept, resume=resume)
 
 
 def hook_summary(output_dir, metadata, root):
@@ -475,6 +880,18 @@ def hook_summary(output_dir, metadata, root):
     )
 
 
+def _cli_thresholds(args):
+    soft = args.soft_threshold
+    hard = args.hard_threshold
+    if args.budgets:
+        derived = load_budget_thresholds(args.budgets)
+        if soft is None:
+            soft = derived["soft_threshold"]
+        if hard is None:
+            hard = derived["hard_threshold"]
+    return soft, hard
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -497,29 +914,69 @@ def main(argv=None):
     hook.add_argument("--budget", type=int, default=2000)
     hook.add_argument("--edit-trigger", type=int)
     hook.add_argument("--edit-keep", type=int, default=0)
+    edit = sub.add_parser("edit-context")
+    edit.add_argument("--input", default="-")
+    edit.add_argument("--placeholder")
+    edit.add_argument("--keep", type=int)
+    edit.add_argument("--json", action="store_true")
+    for command in (checkpoint, hook, edit):
+        command.add_argument("--soft-threshold", type=int)
+        command.add_argument("--hard-threshold", type=int)
+        command.add_argument("--usage-anchor")
+        command.add_argument("--usage-max-age", type=int)
+        command.add_argument("--first-kept", type=int)
+        command.add_argument("--budgets")
+    for command in (checkpoint, hook):
+        command.add_argument("--resume")
     args = parser.parse_args(argv)
     try:
-        sections = None
-        if args.sections:
-            sections = json.loads(Path(args.sections).read_text(encoding="utf-8-sig"))
-        protected = args.protect or None
-        if args.command == "checkpoint":
-            result = write_checkpoint(args.input, args.output, args.root, protected=protected,
-                                       budget=args.budget, sections=sections,
-                                       include_text=args.include_text,
-                                       edit_trigger=args.edit_trigger, edit_keep=args.edit_keep)
-        else:
+        if args.command == "edit-context":
             raw = _read_limited(sys.stdin.buffer, MAX_INPUT_BYTES) if args.input == "-" \
                 else read_input_file(args.input)
-            metadata = write_checkpoint_bytes(raw, args.output, args.root, protected=protected,
-                                               budget=args.budget, sections=sections,
-                                               edit_trigger=args.edit_trigger,
-                                               edit_keep=args.edit_keep)
-            result = {
-                "checkpoint": Path(args.output).as_posix(),
-                "summary": hook_summary(args.output, metadata, args.root),
-                "metadata": metadata,
-            }
+            payload = json.loads(raw.decode("utf-8-sig"))
+            soft_threshold, hard_threshold = _cli_thresholds(args)
+            result = edit_context(
+                payload,
+                soft_threshold=soft_threshold,
+                hard_threshold=hard_threshold,
+                keep=args.keep,
+                placeholder=args.placeholder,
+                usage_anchor=parse_usage_anchor(args.usage_anchor),
+                max_age_s=args.usage_max_age,
+                first_kept=args.first_kept,
+            )
+        else:
+            sections = None
+            if args.sections:
+                sections = json.loads(Path(args.sections).read_text(encoding="utf-8-sig"))
+            protected = args.protect or None
+            soft_threshold, hard_threshold = _cli_thresholds(args)
+            usage_anchor = parse_usage_anchor(args.usage_anchor)
+            if args.command == "checkpoint":
+                result = write_checkpoint(
+                    args.input, args.output, args.root, protected=protected,
+                    budget=args.budget, sections=sections,
+                    include_text=args.include_text,
+                    edit_trigger=args.edit_trigger, edit_keep=args.edit_keep,
+                    soft_threshold=soft_threshold, hard_threshold=hard_threshold,
+                    usage_anchor=usage_anchor, usage_max_age=args.usage_max_age,
+                    first_kept=args.first_kept, resume=args.resume)
+            else:
+                raw = _read_limited(sys.stdin.buffer, MAX_INPUT_BYTES) if args.input == "-" \
+                    else read_input_file(args.input)
+                metadata = write_checkpoint_bytes(
+                    raw, args.output, args.root, protected=protected,
+                    budget=args.budget, sections=sections,
+                    edit_trigger=args.edit_trigger,
+                    edit_keep=args.edit_keep,
+                    soft_threshold=soft_threshold, hard_threshold=hard_threshold,
+                    usage_anchor=usage_anchor, usage_max_age=args.usage_max_age,
+                    first_kept=args.first_kept, resume=args.resume)
+                result = {
+                    "checkpoint": Path(args.output).as_posix(),
+                    "summary": hook_summary(args.output, metadata, args.root),
+                    "metadata": metadata,
+                }
     except (OSError, TypeError, ValueError) as exc:
         print(f"compaction failed: {type(exc).__name__}", file=sys.stderr)
         return 2

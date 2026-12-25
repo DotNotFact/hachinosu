@@ -29,6 +29,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+# affected-deps: tools/eval-run.py tools/development.py tools/perpetual.py tools/compaction.py tools/pipeline.py
+
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "tests" / "golden" / "prompt-surface.sha256"
 SURFACES = (

@@ -6,7 +6,8 @@ param(
     [Parameter(Position = 2,ValueFromRemainingArguments)][string[]]$Extra
 )
 $ErrorActionPreference = 'Stop'
-if ($Extra -and $Command -notin 'pipeline','domain','new','init','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task') { throw 'Unexpected arguments' }
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+if ($Extra -and $Command -notin 'pipeline','domain','new','init','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task','verify') { throw 'Unexpected arguments' }
 $root = Split-Path $PSScriptRoot -Parent
 $env:PYTHONUTF8 = '1'
 
@@ -56,13 +57,92 @@ switch ($Command.ToLower()) {
         exit $LASTEXITCODE
     }
     'verify' {
-        & (Get-Python) -B -X utf8 "$root/tools/skills-check.py" --strict
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & (Get-Python) -B -X utf8 "$root/tools/approval-scan.py" --untrusted "$root/skills"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Update-Links
-        Update-Index
-        & pwsh -NoProfile -File "$root\hooks\verify.ps1"
+        $verifyArgs = @()
+        if ($Target) { $verifyArgs += $Target }
+        if ($Extra) { $verifyArgs += $Extra }
+        $asJson = $false
+        $useAffected = $false
+        $unknownArgs = @()
+        foreach ($arg in $verifyArgs) {
+            switch ($arg) {
+                '--json' { $asJson = $true }
+                '--affected' { $useAffected = $true }
+                default { $unknownArgs += $arg }
+            }
+        }
+        $emitJsonFailure = {
+            param([string]$Id, [int]$Code, [string]$Message)
+            $report = [ordered]@{
+                schema = 1
+                mode = if ($useAffected) { 'affected' } else { 'full' }
+                reason = $Message
+                changed_files = @()
+                checks = @([ordered]@{
+                    id = $Id
+                    status = 'fail'
+                    exit_code = $Code
+                    elapsed_ms = 0
+                    detail = $Message
+                })
+                summary = [ordered]@{ ok = 0; failed = 1; skipped = 0 }
+            }
+            Write-Output ($report | ConvertTo-Json -Depth 8)
+        }
+        if ($unknownArgs.Count -gt 0) {
+            $argumentMessage = 'Unexpected arguments: ' + ($unknownArgs -join ' ')
+            if ($asJson) {
+                & $emitJsonFailure 'arguments' 2 $argumentMessage
+                exit 2
+            }
+            throw $argumentMessage
+        }
+        try {
+            $verifyPy = Get-Python
+        } catch {
+            if ($asJson) {
+                & $emitJsonFailure 'python' 1 $_.Exception.Message
+                exit 1
+            }
+            throw
+        }
+        if ($asJson) {
+            & $verifyPy -B -X utf8 "$root/tools/skills-check.py" --strict *> $null
+            $precheckCode = $LASTEXITCODE
+            if ($precheckCode -eq 0) {
+                & $verifyPy -B -X utf8 "$root/tools/approval-scan.py" --untrusted "$root/skills" *> $null
+                $precheckCode = $LASTEXITCODE
+            }
+            if ($precheckCode -ne 0) {
+                & $emitJsonFailure 'precheck' $precheckCode "precheck failed with exit code $precheckCode"
+                exit $precheckCode
+            }
+        } else {
+            & $verifyPy -B -X utf8 "$root/tools/skills-check.py" --strict
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $verifyPy -B -X utf8 "$root/tools/approval-scan.py" --untrusted "$root/skills"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        try {
+            if ($asJson) {
+                & pwsh -NoProfile -File "$root\scripts\skills-link.ps1" *> $null
+                if ($LASTEXITCODE -ne 0) { throw "skills-link.ps1 завершился с кодом $LASTEXITCODE" }
+                & $verifyPy "$root\scripts\index.py" $root "$root\index.html" projects *> $null
+                if ($LASTEXITCODE -ne 0) { throw "index.py завершился с кодом $LASTEXITCODE" }
+            } else {
+                Update-Links
+                Update-Index
+            }
+        } catch {
+            if ($asJson) {
+                & $emitJsonFailure 'prepare' 1 $_.Exception.Message
+                exit 1
+            }
+            throw
+        }
+        $verifyParams = @('-NoProfile', '-File', "$root\hooks\verify.ps1")
+        if ($asJson) { $verifyParams += '-Json' }
+        if ($useAffected) { $verifyParams += '-Affected' }
+        & pwsh @verifyParams
         exit $LASTEXITCODE
     }
     'check' {
@@ -205,6 +285,13 @@ switch ($Command.ToLower()) {
         catch { 'WARN  Basalt (:8090) не отвечает - локальная модель недоступна, не критично' }
         if (Get-Command docker -ErrorAction SilentlyContinue) { "OK    docker ($((docker --version 2>$null | Select-Object -First 1)))" }
         else { 'WARN  docker не найден - sandbox-бэкенд недоступен, fail-closed' }
+        $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+        if ($wsl) {
+            $distros = @(& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+            if ($LASTEXITCODE -eq 0 -and $distros.Count -gt 0) { "OK    wsl (дистрибутивов $($distros.Count); явный бэкенд: sandbox.py --backend wsl --distro <name>)" }
+            else { 'WARN  wsl.exe есть, но дистрибутивов WSL нет - WSL-бэкенд недоступен, fail-closed' }
+        }
+        else { 'WARN  wsl не найден - WSL-бэкенд недоступен, fail-closed' }
         if ($ok) { 'doctor: OK' } else { 'doctor: есть проблемы'; exit 1 }
     }
     'loop' {
@@ -306,7 +393,7 @@ hachi - единый вход Hachinosu
   hachi freshness  показать карточки с истёкшим сроком ревью
   hachi domain [name] [json] загрузить контракт или проверить наблюдения
   hachi feedback     обезличенные счётчики JSON в stdout
-  hachi verify        гейт: junction'ы, индекс, hooks\verify.ps1
+  hachi verify [--json] [--affected]  гейт: junction'ы, индекс, hooks\verify.ps1, тесты
   hachi check --tier 0|1|2 [--base SHA] [--json]  уровень проверок из tiers.toml
   hachi index         пересобрать index.html
   hachi test          тесты (unittest)

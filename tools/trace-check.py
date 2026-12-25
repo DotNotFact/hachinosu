@@ -6,11 +6,13 @@
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACES = ROOT / "state" / "traces"
+HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 REQUIRED = {
     "ts": str,
@@ -72,6 +74,17 @@ def check_file(path):
         for key in OPTIONAL_LISTS:
             if key in rec and not (isinstance(rec[key], list) and all(isinstance(x, str) for x in rec[key])):
                 errors.append(f"{path}:{no}: {key} должен быть списком строк")
+        if "skill_hashes" in rec:
+            hashes = rec["skill_hashes"]
+            if not isinstance(hashes, dict):
+                errors.append(f"{path}:{no}: skill_hashes должен быть объектом")
+            else:
+                for key, value in hashes.items():
+                    if not isinstance(key, str) or not key:
+                        errors.append(f"{path}:{no}: skill_hashes: ключ должен быть непустой строкой")
+                    elif not isinstance(value, str) or not HASH_RE.fullmatch(value):
+                        errors.append(
+                            f"{path}:{no}: skill_hashes[{key!r}] должен быть sha256 64 hex lowercase")
     return errors
 
 
