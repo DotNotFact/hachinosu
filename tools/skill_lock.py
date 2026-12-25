@@ -136,10 +136,13 @@ def _skill_evals(skill_dir, name):
 
 def _git_commit(root):
     try:
+        blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+                   "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+        env = {key: value for key, value in os.environ.items() if key.upper() not in blocked}
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
             capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=5, check=False)
+            errors="replace", timeout=5, check=False, env=env)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     commit = (proc.stdout or "").strip()

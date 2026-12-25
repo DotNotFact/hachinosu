@@ -384,10 +384,13 @@ def _run_one(root, name, timeout, expected_hash):
     if _digest(path) != expected_hash:
         raise ValueError("test hash mismatch")
     started = time.monotonic()
+    hide = ({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+            if os.name == "nt" else {})
     try:
         proc = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
                                "-p", path.name, "-v"], cwd=root, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                              check=False, **hide)
         output = (proc.stdout or "") + (proc.stderr or "")
         result = {"test": name, "exit_code": proc.returncode,
                   "output_sha256": hashlib.sha256(output.encode()).hexdigest(),

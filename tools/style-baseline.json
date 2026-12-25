@@ -54,6 +54,6 @@
     "empty-catch:tools/pipeline.py:217",
     "empty-catch:tools/strata-kick.ps1:104",
     "empty-catch:tools/strata-kick.ps1:122",
-    "todo-in-new-code:tools/slop_gate.py:17"
+    "todo-in-new-code:tools/slop_gate.py:24"
   ]
 }

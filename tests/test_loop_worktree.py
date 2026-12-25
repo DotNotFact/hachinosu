@@ -16,6 +16,12 @@ import loop_worktree
 GIT = shutil.which("git")
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+
+
 @unittest.skipUnless(GIT, "git required")
 class LoopWorktreeTests(unittest.TestCase):
     def setUp(self):
@@ -28,7 +34,7 @@ class LoopWorktreeTests(unittest.TestCase):
     def git(self, *args, cwd=None):
         proc = subprocess.run(
             [GIT, *args], cwd=cwd or self.repo, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", shell=False)
+            text=True, encoding="utf-8", errors="replace", shell=False, env=_git_env())
         if proc.returncode != 0:
             self.fail(f"git {' '.join(args)} failed: {proc.stdout}\n{proc.stderr}")
         return proc.stdout
@@ -138,7 +144,7 @@ class LoopWorktreeTests(unittest.TestCase):
         branch = subprocess.run(
             [GIT, "show-ref", "--verify", "--quiet",
              f"refs/heads/{result['branch']}"],
-            cwd=self.repo, shell=False)
+            cwd=self.repo, shell=False, env=_git_env())
         self.assertEqual(branch.returncode, 0)
 
     def test_remove_refuses_main_and_unregistered(self):

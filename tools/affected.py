@@ -107,6 +107,12 @@ def _normalize_changed(root, paths):
     return sorted(result)
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {key: value for key, value in os.environ.items() if key.upper() not in blocked}
+
+
 def git_changed_files(root, base="HEAD"):
     root = Path(root).resolve()
     if not shutil.which("git"):
@@ -120,7 +126,7 @@ def git_changed_files(root, base="HEAD"):
         proc = subprocess.run(
             ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            shell=False, check=False,
+            shell=False, check=False, env=_git_env(),
         )
         if proc.returncode != 0:
             lines = (proc.stderr or proc.stdout).strip().splitlines()
@@ -609,12 +615,12 @@ def main(argv=None):
         if args.as_json:
             proc = subprocess.run(
                 cmd, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", shell=False, check=False)
+                errors="replace", shell=False, check=False, env=_git_env())
             payload = {**report, "ran": modules, "stdout": proc.stdout,
                        "stderr": proc.stderr, "exit_code": proc.returncode}
             print(json.dumps(payload, ensure_ascii=False))
             return 0 if proc.returncode == 0 else 1
-        proc = subprocess.run(cmd, cwd=root, shell=False, check=False)
+        proc = subprocess.run(cmd, cwd=root, shell=False, check=False, env=_git_env())
         return 0 if proc.returncode == 0 else 1
     if args.as_json:
         print(json.dumps(report, ensure_ascii=False))

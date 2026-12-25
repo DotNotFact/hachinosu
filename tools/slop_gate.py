@@ -6,10 +6,17 @@ waivers.json: ["RULE:path", ...]; keep it outside the agent's write area.
 Exit: 0 pass, 1 findings, 2 gate/input error.
 """
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {key: value for key, value in os.environ.items() if key.upper() not in blocked}
 
 CODE = {".py", ".ps1", ".ts", ".tsx", ".js", ".jsx", ".rs", ".cs"}
 TEST_PATH = re.compile(r"(^|/)(tests?|evals)/|\.(test|spec)\.|_test\.")
@@ -39,7 +46,7 @@ SELF_BASELINE = frozenset({
 def repo_root():
     done = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
-        capture_output=True, encoding="utf-8", errors="replace", check=True,
+        capture_output=True, encoding="utf-8", errors="replace", check=True, env=_git_env(),
     )
     root = done.stdout.strip()
     if not root:
@@ -50,7 +57,7 @@ def repo_root():
 def git(root, *args):
     done = subprocess.run(
         ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
-        capture_output=True, encoding="utf-8", errors="replace", check=True,
+        capture_output=True, encoding="utf-8", errors="replace", check=True, env=_git_env(),
     )
     return done.stdout
 

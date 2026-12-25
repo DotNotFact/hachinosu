@@ -23,6 +23,12 @@ def write(path, text):
     path.write_text(text, encoding="utf-8")
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+
+
 class AffectedRepositoryFixture(unittest.TestCase):
     def setUp(self):
         if not GIT:
@@ -107,7 +113,7 @@ class AffectedRepositoryFixture(unittest.TestCase):
         return subprocess.run(
             ["git", "-C", str(self.root), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=True)
+            check=True, env=_git_env())
 
     def cli(self, *args):
         return subprocess.run(

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -910,6 +911,44 @@ class ReviewFixesTests(unittest.TestCase):
             rec = perpetual.run_one(3, "reviewer", "m", review_timeout=777)
         self.assertEqual(rec["gate"], "ok")
         reviewer.assert_called_once_with(3, "m", timeout=777)
+
+    @unittest.skipUnless(os.name == "nt", "Windows console flags test")
+    def test_child_process_kwargs_hide_console_on_windows(self):
+        kwargs = perpetual.child_process_kwargs()
+        self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW)
+
+    @unittest.skipUnless(os.name == "nt", "Windows console flags test")
+    def test_process_command_line_hides_console(self):
+        completed = mock.Mock(returncode=0, stdout="python tools/perpetual.py\n", stderr="")
+        with mock.patch.object(perpetual.subprocess, "run", return_value=completed) as runner:
+            self.assertEqual(perpetual.process_command_line(123), "python tools/perpetual.py")
+        kwargs = runner.call_args.kwargs
+        self.assertTrue(kwargs.get("creationflags", 0) & subprocess.CREATE_NO_WINDOW)
+
+    @unittest.skipUnless(os.name == "nt", "Windows console flags test")
+    def test_lane_claims_hides_console(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "wiki").mkdir()
+            (root / "wiki" / "a.md").write_text("x\n", encoding="utf-8")
+            (root / "tools").mkdir()
+            completed = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(perpetual.subprocess, "run", return_value=completed) as runner:
+                findings, gate = perpetual.lane_claims(1, root)
+            self.assertEqual((findings, gate), ([], "ok"))
+            self.assertEqual(runner.call_count, 3)
+            for call in runner.call_args_list:
+                self.assertTrue(call.kwargs.get("creationflags", 0) & subprocess.CREATE_NO_WINDOW)
+
+    @unittest.skipUnless(os.name == "nt", "Windows console flags test")
+    def test_command_helpers_hide_console(self):
+        completed = mock.Mock(returncode=0, stdout="{}", stderr="")
+        with mock.patch.object(perpetual.subprocess, "run", return_value=completed) as runner:
+            perpetual.command_json([sys.executable, "-c", "print('{}')"])
+            perpetual.command_text([sys.executable, "-c", "print('{}')"])
+        self.assertEqual(runner.call_count, 2)
+        for call in runner.call_args_list:
+            self.assertTrue(call.kwargs.get("creationflags", 0) & subprocess.CREATE_NO_WINDOW)
 
 
 if __name__ == "__main__":

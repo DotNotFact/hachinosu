@@ -17,6 +17,12 @@ import tier_runner
 GIT = shutil.which("git")
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+
+
 def toml_str(value):
     return json.dumps(value, ensure_ascii=False)
 
@@ -313,7 +319,7 @@ class TierRunnerAffectedTests(unittest.TestCase):
         return subprocess.run(
             ["git", "-C", str(self.root), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=True)
+            check=True, env=_git_env())
 
     def init_repo(self):
         self.git("init", "-q")

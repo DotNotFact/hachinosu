@@ -137,6 +137,13 @@ LIVE_WINDOW_SECONDS = 900
 REVIEW_TIMEOUT = 600.0
 
 
+def child_process_kwargs():
+    """Скрыть консольное окно у дочерних процессов detached-демона на Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 def _pid_exists(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -170,7 +177,8 @@ def process_command_line(pid):
         try:
             proc = subprocess.run(
                 [executable, "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                **child_process_kwargs())
         except (OSError, subprocess.SubprocessError):
             return None
         if proc.returncode != 0:
@@ -239,7 +247,8 @@ def lane_claims(round_no, root=ROOT):
         try:
             r = subprocess.run([sys.executable, "-X", "utf8", str(root / "tools/claims-check.py"), str(f),
                                  "--roots", str(root)], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=30)
+                                encoding="utf-8", errors="replace", timeout=30,
+                                **child_process_kwargs())
         except (OSError, subprocess.SubprocessError) as exc:
             findings.append({"severity": "КРИТ", "claim": f"{f.name}: claims-check не запустился",
                              "evidence": type(exc).__name__})
@@ -851,7 +860,7 @@ def _command_argv(argv):
 
 def command_json(argv, timeout=3):
     try:
-        proc = subprocess.run(_command_argv(argv), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+        proc = subprocess.run(_command_argv(argv), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **child_process_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": type(exc).__name__}
     try:
@@ -871,7 +880,7 @@ def command_json(argv, timeout=3):
 
 def command_text(argv, timeout=8):
     try:
-        proc = subprocess.run(_command_argv(argv), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+        proc = subprocess.run(_command_argv(argv), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **child_process_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": type(exc).__name__}
     if proc.returncode:

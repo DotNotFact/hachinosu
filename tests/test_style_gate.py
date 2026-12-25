@@ -12,6 +12,12 @@ TOOL = ROOT / "tools" / "style_gate.py"
 GIT = shutil.which("git")
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+
+
 @unittest.skipUnless(GIT, "git required")
 class StyleGateTests(unittest.TestCase):
     def setUp(self):
@@ -21,7 +27,7 @@ class StyleGateTests(unittest.TestCase):
 
         def git(*args):
             proc = subprocess.run([GIT, *args], cwd=self.root, capture_output=True,
-                                   text=True, encoding="utf-8", check=True)
+                                   text=True, encoding="utf-8", check=True, env=_git_env())
             return proc.stdout
 
         self.git = git

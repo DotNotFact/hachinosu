@@ -80,10 +80,16 @@ def _is_reparse(path):
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {key: value for key, value in os.environ.items() if key.upper() not in blocked}
+
+
 def _git(root, *args, check=False):
     proc = subprocess.run(
         ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
-        capture_output=True, encoding="utf-8", errors="replace",
+        capture_output=True, encoding="utf-8", errors="replace", env=_git_env(),
     )
     if check and proc.returncode != 0:
         message = (proc.stderr or proc.stdout).strip() or "git failed: " + " ".join(args)
@@ -104,7 +110,7 @@ def resolve_root(explicit=None):
         return root
     proc = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
-        capture_output=True, encoding="utf-8", errors="replace",
+        capture_output=True, encoding="utf-8", errors="replace", env=_git_env(),
     )
     if proc.returncode == 0 and proc.stdout.strip():
         return Path(proc.stdout.strip()).resolve()

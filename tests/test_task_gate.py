@@ -1,10 +1,12 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "task_gate.py"
@@ -431,6 +433,16 @@ class TaskGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["gate"], "ok")
         self.assertTrue(evidence.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows console flags test")
+    def test_run_tests_hides_console_window(self):
+        contract = self.contract()
+        completed = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(task_gate.subprocess, "run", return_value=completed) as runner:
+            result = task_gate.run_tests(contract, self.root, self.root / "evidence.jsonl")
+        self.assertEqual(result["gate"], "ok")
+        kwargs = runner.call_args.kwargs
+        self.assertTrue(kwargs.get("creationflags", 0) & subprocess.CREATE_NO_WINDOW)
 
 
 if __name__ == "__main__":

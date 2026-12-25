@@ -57,12 +57,18 @@ def require_git():
     return exe
 
 
+def _git_env():
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+               "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+    return {key: value for key, value in os.environ.items() if key.upper() not in blocked}
+
+
 def _git(repo, *args, check=True):
     exe = require_git()
     proc = subprocess.run(
         [exe, "-C", str(repo), *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        shell=False, check=False,
+        shell=False, check=False, env=_git_env(),
     )
     if check and proc.returncode != 0:
         message = (proc.stderr or proc.stdout or "").strip()

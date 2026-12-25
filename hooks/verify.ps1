@@ -3,6 +3,11 @@
 # FAIL, а не SKIP: нет python — гейт красный (канон: «скилл/гейт, которого не видно, — это FAIL»).
 
 $ErrorActionPreference = 'Stop'
+# Не наследовать окружение git-хука (GIT_DIR/GIT_WORK_TREE/...): тесты и инструменты
+# создают собственные временные git-репозитории и не должны попадать в домашний.
+foreach ($name in @('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_PREFIX','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY')) {
+  Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+}
 $root = Split-Path $PSScriptRoot -Parent
 $fail = 0
 function Fail($m) { "FAIL: $m"; $script:fail++ }
