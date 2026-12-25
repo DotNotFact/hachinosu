@@ -10,6 +10,8 @@ class StarterTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         lock = root / ".hachi/lock.json"
         if not lock.exists():
+            guide = (root / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertNotIn("\nHachinosu profile: ", guide, "Copy .agents and .hachi with the project")
             self.assertFalse((root / ".hachi/VERSION").exists(), "Missing project skill lock")
             return
         self.assertEqual(lock.resolve(), lock)

@@ -20,6 +20,19 @@ TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 check_file = runpy.run_path(str(ROOT / "tools" / "trace-check.py"))["check_file"]
 
 
+def _linked(p):
+    """True if p or any parent is a symlink/junction (reparse point).
+    Unlike resolve()==path, tolerates Windows 8.3 short names (DOTNOT~1)."""
+    for q in (p, *p.parents):
+        try:
+            st = os.lstat(q)
+        except OSError:
+            continue
+        if os.path.islink(q) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def read(path):
     if path.stat().st_size > 65536:
         raise ValueError("input too large")
@@ -176,7 +189,7 @@ def metrics(rows):
 def dashboard():
     rows = []
     for path in sorted(TRACE.glob("*.jsonl")):
-        if path.resolve() != path or check_file(path):
+        if _linked(path) or check_file(path):
             raise ValueError("invalid trace, run trace-check")
         rows.extend(json.loads(s) for s in path.read_text(encoding="utf-8").splitlines() if s.strip())
     cards = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics(rows))

@@ -1,7 +1,23 @@
 # -Check только проверяет обе проекции. Конфликты всегда останавливают гейт.
+# Перед созданием ссылок (кроме -Check) проверяет skills, если инструменты доступны.
 param([switch]$Check)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (-not $Check) {
+    $checker = Join-Path $root 'tools\skills-check.py'
+    $scanner = Join-Path $root 'tools\approval-scan.py'
+    if (Test-Path -LiteralPath $checker -PathType Leaf) {
+        $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+        if (-not $py -or $py -like '*WindowsApps*') { $py = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+        if (-not $py) { throw 'python не найден: проверка skills перед линковкой невозможна' }
+        & $py -B -X utf8 $checker --strict
+        if ($LASTEXITCODE -ne 0) { throw 'skills-check не пройден: линковка отменена' }
+        if (Test-Path -LiteralPath $scanner -PathType Leaf) {
+            & $py -B -X utf8 $scanner --untrusted (Join-Path $root 'skills')
+            if ($LASTEXITCODE -ne 0) { throw 'approval-scan не пройден: линковка отменена' }
+        }
+    }
+}
 $skills = @(Get-ChildItem -LiteralPath (Join-Path $root 'skills') -Directory)
 if (-not $skills) { throw 'Нет каталогов скиллов.' }
 $kind = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }

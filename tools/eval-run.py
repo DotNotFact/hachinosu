@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import uuid
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -108,8 +109,284 @@ def measured_usage(raw):
     return tuple(map(sum, zip(*steps.values()))) if steps else summary
 
 
-def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome):
-    return {
+def _cache_pair(tokens):
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    read = cache.get("read", tokens.get("cache_read_input_tokens", tokens.get("cache_read_tokens")))
+    write = cache.get("write", tokens.get("cache_creation_input_tokens", tokens.get("cache_write_tokens")))
+    for detail_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = tokens.get(detail_key)
+        if isinstance(details, dict) and read is None:
+            read = details.get("cached_tokens")
+    found = False
+    if type(read) is int and read >= 0:
+        found = True
+    else:
+        read = 0
+    if type(write) is int and write >= 0:
+        found = True
+    else:
+        write = 0
+    return (read, write) if found else None
+
+
+def measured_cache(raw):
+    """Return (cache_read_tokens, cache_write_tokens) from explicit provider counters only."""
+    steps = {}
+    summary = None
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "step_finish":
+            part = event.get("part")
+            pair = _cache_pair(part.get("tokens")) if isinstance(part, dict) else None
+            if pair is not None:
+                key = part.get("id")
+                if not isinstance(key, str) or not key:
+                    key = len(steps)
+                steps[key] = pair
+        elif isinstance(event.get("usage"), dict):
+            pair = _cache_pair(event["usage"])
+            if pair is not None:
+                summary = pair
+    if steps:
+        return tuple(map(sum, zip(*steps.values())))
+    return summary
+
+
+def _nonnegative_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _event_cost(payload):
+    if not isinstance(payload, dict):
+        return None
+    for key in ("cost", "usd", "total_cost"):
+        if key in payload:
+            return _nonnegative_number(payload[key])
+    return None
+
+
+def _measured_cost_state(raw):
+    """Return (explicit_total_or_None, saw_any_explicit_cost)."""
+    steps = {}
+    missing = False
+    summary = None
+    saw_cost = False
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "step_finish":
+            part = event.get("part")
+            if not isinstance(part, dict):
+                missing = True
+                continue
+            cost = _event_cost(part)
+            if cost is None:
+                missing = True
+                continue
+            saw_cost = True
+            key = part.get("id")
+            if not isinstance(key, str) or not key:
+                key = len(steps)
+            if key in steps and steps[key] != cost:
+                return None, True
+            steps[key] = cost
+        else:
+            cost = _event_cost(event)
+            if cost is None and isinstance(event.get("usage"), dict):
+                cost = _event_cost(event["usage"])
+            if cost is not None:
+                saw_cost = True
+                summary = cost
+    if missing:
+        return None, saw_cost
+    if steps:
+        return sum(steps.values()), True
+    return summary, saw_cost
+
+
+def measured_cost(raw):
+    """Return explicit provider cost in usd from usage events only, else None."""
+    return _measured_cost_state(raw)[0]
+
+
+def _registry_models(registry_path=None):
+    path = Path(registry_path) if registry_path is not None else ROOT / "state" / "models" / "registry.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set()
+    if not isinstance(data, dict):
+        return set(), set()
+    free = set()
+    if isinstance(data.get("openrouter_free"), list):
+        free = {item for item in data["openrouter_free"] if isinstance(item, str) and item}
+    basalt = set()
+    if isinstance(data.get("basalt"), list):
+        for row in data["basalt"]:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
+                basalt.add(row["id"])
+    return free, basalt
+
+
+def confirmed_zero_price(model, registry_path=None):
+    """True only for a model with a confirmed zero price: explicit :free/-free id,
+    local basalt model, or an id from the free-only registry snapshot."""
+    if not isinstance(model, str) or not model.strip():
+        return False
+    model = model.strip()
+    free, basalt = _registry_models(registry_path)
+    parts = model.split("/")
+    variants = {"/".join(parts[index:]) for index in range(len(parts))}
+    if variants & free:
+        return True
+    lower = model.lower()
+    if lower.endswith(":free") or lower.endswith("-free"):
+        return True
+    if lower.startswith("basalt/"):
+        return True
+    if variants & basalt:
+        return True
+    return False
+
+
+def measured_usd(raw, model=None, registry_path=None):
+    """Explicit provider cost, else 0.0 only for a confirmed zero-price model, else None."""
+    cost, saw_cost = _measured_cost_state(raw)
+    if cost is not None:
+        return cost
+    if saw_cost:
+        return None
+    if confirmed_zero_price(model, registry_path):
+        return 0.0
+    return None
+
+
+def _summary_cache_detail(usage):
+    if not isinstance(usage, dict):
+        return None
+    input_value = usage.get("input_tokens", usage.get("prompt_tokens"))
+    cache = usage.get("cache")
+    if isinstance(cache, dict) and ("read" in cache or "write" in cache):
+        read, write = cache.get("read", 0), cache.get("write", 0)
+        if type(input_value) is not int or input_value < 0:
+            return None
+        if type(read) is not int or read < 0 or type(write) is not int or write < 0:
+            return None
+        return (read, write, input_value + read + write)
+    if any(key in usage for key in ("cache_read_input_tokens", "cache_creation_input_tokens",
+                                     "cache_read_tokens", "cache_write_tokens")):
+        read = usage.get("cache_read_input_tokens", usage.get("cache_read_tokens", 0))
+        write = usage.get("cache_creation_input_tokens", usage.get("cache_write_tokens", 0))
+        if type(input_value) is not int or input_value < 0:
+            return None
+        if type(read) is not int or read < 0 or type(write) is not int or write < 0:
+            return None
+        return (read, write, input_value + read + write)
+    for detail_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(detail_key)
+        if isinstance(details, dict) and "cached_tokens" in details:
+            cached = details.get("cached_tokens")
+            if type(input_value) is not int or input_value < 0:
+                return None
+            if type(cached) is not int or cached < 0:
+                return None
+            return (cached, 0, input_value)
+    return None
+
+
+def measured_cache_detail(raw):
+    """Return (cache_read, cache_write, input_total) from explicit counters or None.
+    input_total is the full prompt denominator: non-cached input + cache read + cache write
+    for OpenCode step_finish, prompt_tokens for OpenAI-style cached_tokens details."""
+    steps = {}
+    summary = None
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "step_finish":
+            part = event.get("part")
+            if not isinstance(part, dict) or not isinstance(part.get("tokens"), dict):
+                return None
+            tokens = part["tokens"]
+            pair = _cache_pair(tokens)
+            input_value = tokens.get("input")
+            if pair is None or type(input_value) is not int or input_value < 0:
+                return None
+            key = part.get("id")
+            if not isinstance(key, str) or not key:
+                key = len(steps)
+            row = (pair[0], pair[1], input_value + pair[0] + pair[1])
+            if key in steps and steps[key] != row:
+                return None
+            steps[key] = row
+        elif isinstance(event.get("usage"), dict):
+            row = _summary_cache_detail(event["usage"])
+            if row is not None:
+                summary = row
+    if steps:
+        return (sum(row[0] for row in steps.values()),
+                sum(row[1] for row in steps.values()),
+                sum(row[2] for row in steps.values()))
+    return summary
+
+
+def _cache_ratio(detail):
+    if detail is None:
+        return None
+    read, write, total = detail
+    if total <= 0:
+        return None
+    return round(read / total, 6)
+
+
+def measured_cache_ratio(raw):
+    """Return cache hit ratio 0..1 from explicit counters, else None."""
+    return _cache_ratio(measured_cache_detail(raw))
+
+
+def _format_usd(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "unknown"
+    return f"{value:.10g}"
+
+
+def format_resources(tokens=None, cache=None, usd=None, elapsed_ms=None):
+    """Format the per-turn resource counter: tokens=… cache=… usd=… elapsed_ms=…"""
+    tokens_text = (f"{tokens[0]}/{tokens[1]}"
+                    if isinstance(tokens, (tuple, list)) and len(tokens) == 2 else "unknown")
+    cache_text = (f"{cache[0]}/{cache[1]}"
+                   if isinstance(cache, (tuple, list)) and len(cache) == 2 else "unknown")
+    usd_text = "unknown" if usd is None else _format_usd(usd)
+    elapsed_text = (str(int(elapsed_ms))
+                     if isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
+                     else "unknown")
+    return f"tokens={tokens_text} cache={cache_text} usd={usd_text} elapsed_ms={elapsed_text}"
+
+
+def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome, files_loaded=None,
+                  cache=None, cache_hit_ratio=None, usd=None):
+    # files_loaded — факт: что лежало в песочнице. skills_loaded НЕ пишем:
+    # наличие SKILL.md не доказывает, что модель его прочитала.
+    rec = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "session": "eval-run",
         "task": f"{skill}#{case['n']}",
@@ -120,6 +397,16 @@ def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome):
         "gate": gate,
         "outcome": outcome,
     }
+    if files_loaded:
+        rec["files_loaded"] = files_loaded
+    if cache is not None:
+        rec["cache_read_tokens"] = cache[0]
+        rec["cache_write_tokens"] = cache[1]
+    if cache_hit_ratio is not None:
+        rec["cache_hit_ratio"] = cache_hit_ratio
+    if usd is not None:
+        rec["usd"] = usd
+    return rec
 
 
 def render_plan(skill, cases, model, judge, run, timeout):
@@ -136,8 +423,21 @@ def render_plan(skill, cases, model, judge, run, timeout):
     return "\n".join(lines)
 
 
+def _linked(p):
+    """True if p or any parent is a symlink/junction (reparse point).
+    Unlike resolve()==path, tolerates Windows 8.3 short names (DOTNOT~1)."""
+    for q in (p, *p.parents):
+        try:
+            st = os.lstat(q)
+        except OSError:
+            continue
+        if os.path.islink(q) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def plain_file(path):
-    return path.resolve(strict=True) == path and path.is_file()
+    return path.is_file() and not _linked(path)
 
 
 def input_digest(sandbox, case, timeout):
@@ -164,7 +464,7 @@ def make_sandbox(skill):
     except OSError:
         shutil.rmtree(sandbox)
         raise
-    return sandbox
+    return sandbox, [rel.as_posix() for _, rel in files]
 
 
 def opencode_cmd(*args):
@@ -172,7 +472,7 @@ def opencode_cmd(*args):
     if not exe:
         return None
     if exe.lower().endswith((".cmd", ".bat")):
-        return ["cmd", "/c", exe, *args]
+        return ["cmd", "/c", exe, *args]  # approval-scan: allow cmd-shell - Windows .cmd shim
     return [exe, *args]
 
 
@@ -196,8 +496,8 @@ def judge_prompt(case, output):
     return (
         "Ты - строгий грейдер eval-кейса. Твой ответ - РОВНО одна строка JSON без markdown, "
         "без текста до или после. Шаблон: "
-        '{"items":[{"item":"<пункт чек-листа>","pass":true}],"verdict":"pass"} '
-        "или verdict \"fail\".\n\n"
+        '{"items":[{"item":"<пункт чек-листа>","pass":true}],"verdict":"pass","reason":""} '
+        "или verdict \"fail\" с обязательным reason (строка до 500 символов: что именно не так).\n\n"
         f"## Чек-лист правильного ответа\n{expected}\n\n"
         f"## Признаки провала\n{fails}\n\n"
         f"## Ответ проверяемого агента (может быть обрезан)\n```\n{output[:6000]}\n```"
@@ -242,6 +542,29 @@ def parse_judge(raw):
     return verdicts[-1] if verdicts else None
 
 
+def valid_judge(candidate, expected):
+    if not isinstance(candidate, dict) or candidate.get("verdict") not in ("pass", "fail"):
+        return False
+    items = candidate.get("items")
+    if not (isinstance(items, list) and len(items) == len(expected)
+            and all(isinstance(item, dict) and type(item.get("pass")) is bool
+                    and item.get("item") == item_expected
+                    for item, item_expected in zip(items, expected))):
+        return False
+    if candidate["verdict"] == "fail":
+        reason = candidate.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            return False
+    elif not all(item["pass"] for item in items):
+        return False
+    return True
+
+
+def accepted_case_count(cases, passes, min_passes, repeat):
+    needed = min_passes if min_passes else repeat
+    return sum(1 for case in cases if passes.get(case["n"], 0) >= needed)
+
+
 def stats_row(skill, case, model, run_id, passed, tokens_in, tokens_out, seconds, rel_file, judge):
     note = "exec ok" if passed else "exec failed"
     note += f", rubric {judge.get('verdict')}" if judge else ", ungraded"
@@ -269,6 +592,8 @@ def main(argv):
     ap.add_argument("skill")
     ap.add_argument("--model")
     ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--min-passes", type=int, default=0,
+                    help="сколько из --repeat попыток должно пройти (0 = все)")
     ap.add_argument("--judge", default=None)
     ap.add_argument("--max-cases", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=300)
@@ -282,7 +607,8 @@ def main(argv):
     if (not re.fullmatch(r"[\w-]+", args.skill)
             or any(value is not None and not re.fullmatch(r"[\w][\w./:+-]*", value)
                    for value in (args.model, args.judge))
-            or min(args.timeout, args.repeat, args.max_cases) < 1):
+            or min(args.timeout, args.repeat, args.max_cases) < 1
+            or args.min_passes < 0 or args.min_passes > args.repeat):
         print("invalid skill, model or limits")
         return 2
     evals = SKILLS / args.skill / "evals.md"
@@ -307,11 +633,12 @@ def main(argv):
     TRACES.mkdir(parents=True, exist_ok=True)
     trace_file = TRACES / f"{datetime.now().strftime('%Y-%m-%d')}.jsonl"
 
-    ran = ok = rubric_pass = accepted = 0
+    ran = ok = rubric_pass = 0
+    case_passes = {case["n"]: 0 for case in cases}
     seconds = 0.0
     for index, case in enumerate(cases * args.repeat, 1):
         run_id = f"{batch}-{index}"
-        sandbox = make_sandbox(args.skill)
+        sandbox, loaded = make_sandbox(args.skill)
         try:
             fingerprint = input_digest(sandbox, case, args.timeout)
             stdout, stderr, code, elapsed, timed_out = run_opencode(case["prompt"], args.model, sandbox, args.timeout)
@@ -341,25 +668,45 @@ def main(argv):
                     candidate = json.loads(extract_text(judge_raw))
                 except ValueError:
                     candidate = None
-                if isinstance(candidate, dict) and candidate.get("verdict") in ("pass", "fail"):
-                    items = candidate.get("items")
-                    if (isinstance(items, list) and len(items) == len(case["expected"])
-                            and all(isinstance(item, dict) and type(item.get("pass")) is bool
-                                    and item.get("item") == expected
-                                    for item, expected in zip(items, case["expected"]))
-                            and (candidate["verdict"] == "fail" or all(item["pass"] for item in items))):
-                        judge = candidate
-                        rubric_pass += judge["verdict"] == "pass"
+                if valid_judge(candidate, case["expected"]):
+                    judge = candidate
+                    rubric_pass += judge["verdict"] == "pass"
 
         seconds += judge_elapsed
         complete = exec_ok and (not args.judge or judge is not None)
         passed = complete and (judge is None or judge["verdict"] == "pass")
-        accepted += passed
+        if passed:
+            case_passes[case["n"]] += 1
         gate = ("skip" if judge is None else "ok") if passed else "fail"
         outcome = "done" if passed else ("continue" if complete else "blocked")
-        trace = trace_record(args.skill, case, args.model, tokens_in, tokens_out, gate, outcome)
         judge_usage = measured_usage(judge_raw) if judge_exit is not None else (0, 0)
-        trace["elapsed_ms"] = round(1000 * (elapsed + judge_elapsed))
+        judge_ran = bool(args.judge) and judge_exit is not None
+        cache = measured_cache(stdout)
+        judge_cache = measured_cache(judge_raw) if judge_ran else None
+        if judge_ran:
+            cache_total = ((cache[0] + judge_cache[0], cache[1] + judge_cache[1])
+                            if cache is not None and judge_cache is not None else None)
+        else:
+            cache_total = cache
+        detail = measured_cache_detail(stdout)
+        judge_detail = measured_cache_detail(judge_raw) if judge_ran else None
+        if judge_ran:
+            cache_ratio = _cache_ratio(
+                (detail[0] + judge_detail[0], detail[1] + judge_detail[1],
+                 detail[2] + judge_detail[2])
+                if detail is not None and judge_detail is not None else None)
+        else:
+            cache_ratio = _cache_ratio(detail)
+        usd = measured_usd(stdout, args.model)
+        if judge_ran:
+            judge_usd = measured_usd(judge_raw, args.judge)
+            usd = usd + judge_usd if usd is not None and judge_usd is not None else None
+        elapsed_ms = round(1000 * (elapsed + judge_elapsed))
+        trace = trace_record(args.skill, case, args.model, tokens_in, tokens_out, gate, outcome,
+                              files_loaded=loaded, cache=cache_total)
+        trace["cache_hit_ratio"] = cache_ratio
+        trace["usd"] = usd
+        trace["elapsed_ms"] = elapsed_ms
         trace["usage_known"] = usage is not None and judge_usage is not None and not (timed_out or judge_to)
         if judge_usage:
             trace["tokens_in"] += judge_usage[0]
@@ -376,10 +723,18 @@ def main(argv):
             "title": case["title"],
             "model": args.model,
             "judge": args.judge,
+            "attempts": args.repeat,
+            "passes": case_passes[case["n"]],
+            "min_passes": args.min_passes,
             "exit": code,
             "timed_out": timed_out,
             "seconds": elapsed,
             "usage_known": usage is not None and not timed_out,
+            "cache_read_tokens": trace.get("cache_read_tokens"),
+            "cache_write_tokens": trace.get("cache_write_tokens"),
+            "cache_hit_ratio": cache_ratio,
+            "usd": usd,
+            "elapsed_ms": elapsed_ms,
             "judge_seconds": judge_elapsed,
             "judge_usage": judge_usage if judge_exit is not None else None,
             "tokens_in": tokens_in,
@@ -401,11 +756,16 @@ def main(argv):
                       trace["tokens_out"] if trace["usage_known"] else "—",
                       elapsed + judge_elapsed, rel_file, judge)
         )
-        count = f"{trace['tokens_in']}/{trace['tokens_out']}" if trace["usage_known"] else "unknown"
-        print(f"  кейс {case['n']}: {gate}/{outcome} · exit {code}{' (timeout)' if timed_out else ''} · {elapsed + judge_elapsed}s · tokens {count}")
-    print(f"прогон: {ran} кейсов, прогон ok {ok}, рубрика pass {rubric_pass}, {seconds:.0f}s")
+        resources = format_resources(
+            (trace["tokens_in"], trace["tokens_out"]) if trace["usage_known"] else None,
+            cache_total, usd, elapsed_ms)
+        print(f"  кейс {case['n']}: {gate}/{outcome} · exit {code}{' (timeout)' if timed_out else ''} · {resources}")
+    accepted = accepted_case_count(cases, case_passes, args.min_passes, args.repeat)
+    needed = args.min_passes if args.min_passes else args.repeat
+    print(f"прогон: {ran} попыток, прогон ok {ok}, рубрика pass {rubric_pass}, {seconds:.0f}s")
+    print(f"приёмка: {accepted}/{len(cases)} кейсов (нужно >= {needed} из {args.repeat} попыток)")
     print("приёмка правки - «не хуже и строго лучше» на одном наборе (skills\\eval-runner)")
-    return 0 if accepted == ran else 1
+    return 0 if accepted == len(cases) else 1
 
 
 if __name__ == "__main__":

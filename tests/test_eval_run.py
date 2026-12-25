@@ -45,6 +45,52 @@ class EvalRunTest(unittest.TestCase):
             path.write_bytes(b"second")
             self.assertNotEqual(first, digest())
 
+    def test_linked_detects_reparse_and_real_junction(self):
+        import os
+        import subprocess
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            target = root / "target"
+            target.mkdir()
+            plain = target / "file.txt"
+            plain.write_text("x", encoding="utf-8")
+            self.assertFalse(eval_run._linked(plain))
+            with mock.patch.object(eval_run.os, "lstat",
+                                   return_value=SimpleNamespace(st_mode=0, st_file_attributes=0x400)):
+                self.assertTrue(eval_run._linked(plain))
+            if os.name == "nt":
+                junction = root / "link"
+                made = subprocess.run(
+                    ["cmd", "/d", "/s", "/c", "mklink", "/J", str(junction), str(target)],  # approval-scan: allow cmd-shell - NTFS junction fixture
+                    capture_output=True, text=True, encoding="utf-8", errors="replace")
+                self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+                try:
+                    self.assertTrue(eval_run._linked(junction / "file.txt"))
+                    self.assertTrue(eval_run.plain_file(plain))
+                    self.assertFalse(eval_run.plain_file(junction / "file.txt"))
+                finally:
+                    junction.rmdir()
+                self.assertTrue(plain.exists())
+
+    def test_judge_requires_reason_on_fail_and_min_passes(self):
+        expected = ["a", "b"]
+        base = {"items": [{"item": "a", "pass": False}, {"item": "b", "pass": True}], "verdict": "fail"}
+        self.assertFalse(eval_run.valid_judge(base, expected))
+        self.assertTrue(eval_run.valid_judge({**base, "reason": "a failed"}, expected))
+        self.assertFalse(eval_run.valid_judge({**base, "reason": "x" * 501}, expected))
+        self.assertTrue(eval_run.valid_judge({
+            "items": [{"item": "a", "pass": True}, {"item": "b", "pass": True}], "verdict": "pass"}, expected))
+        self.assertFalse(eval_run.valid_judge({
+            "items": [{"item": "a", "pass": False}, {"item": "b", "pass": True}], "verdict": "pass"}, expected))
+        self.assertIn("reason", eval_run.judge_prompt({"expected": expected, "fail": []}, "answer"))
+        cases = [{"n": 1}, {"n": 2}]
+        self.assertEqual(eval_run.accepted_case_count(cases, {1: 2, 2: 1}, 0, 2), 1)
+        self.assertEqual(eval_run.accepted_case_count(cases, {1: 2, 2: 1}, 2, 3), 1)
+        self.assertEqual(eval_run.accepted_case_count(cases, {1: 3, 2: 3}, 3, 3), 2)
+        with mock.patch("builtins.print"):
+            self.assertEqual(eval_run.main(["eval-run.py", "review", "--repeat", "1", "--min-passes", "2"]), 2)
+
     def test_usage_requires_real_event(self):
         measure = eval_run.measured_usage
         self.assertIsNone(measure('{"input_tokens":500,"output_tokens":10}'))
@@ -53,6 +99,13 @@ class EvalRunTest(unittest.TestCase):
         step = '{"type":"step_finish","part":{"id":"a","tokens":{"input":7,"output":2}}}'
         self.assertEqual(measure("\n".join([step, step, step.replace('"a"', '"b"')])), (14, 4))
         self.assertIsNone(measure(step+'\n{"type":"step_finish"}'))
+
+    def test_cache_counters_are_extracted_only_when_present(self):
+        self.assertIsNone(eval_run.measured_cache('{"usage":{"input_tokens":5,"output_tokens":2}}'))
+        step = '{"type":"step_finish","part":{"id":"a","tokens":{"input":7,"output":2,"cache":{"read":100,"write":10}}}}'
+        self.assertEqual(eval_run.measured_cache(step + "\n" + step.replace('"a"', '"b"')), (200, 20))
+        summary = '{"usage":{"prompt_tokens":5,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":40}}}'
+        self.assertEqual(eval_run.measured_cache(summary), (40, 0))
 
     def test_no_model_no_dispatch(self):
         with mock.patch.object(eval_run, "run_opencode") as runner, mock.patch("builtins.print"):
@@ -162,6 +215,130 @@ class EvalRunTest(unittest.TestCase):
         plan = eval_run.render_plan("demo", eval_run.parse_cases(SAMPLE), "opencode/x", None, False, 300)
         self.assertIn("кейсов: 2", plan)
         self.assertIn("dry-run", plan)
+
+    def test_cost_and_usd_are_honest_about_unknown(self):
+        step_zero = '{"type":"step_finish","part":{"id":"a","tokens":{"input":7,"output":2},"cost":0}}'
+        step_paid = '{"type":"step_finish","part":{"id":"b","tokens":{"input":7,"output":2},"cost":0.25}}'
+        self.assertEqual(eval_run.measured_cost(step_zero), 0)
+        self.assertEqual(eval_run.measured_cost(step_zero + "\n" + step_paid), 0.25)
+        self.assertIsNone(eval_run.measured_cost(
+            '{"type":"step_finish","part":{"id":"a","tokens":{"input":7,"output":2}}}'))
+        self.assertIsNone(eval_run.measured_cost('{"usage":{"input_tokens":5,"output_tokens":2}}'))
+        self.assertEqual(eval_run.measured_cost(
+            '{"usage":{"input_tokens":5,"output_tokens":2,"cost":0.01}}'), 0.01)
+        self.assertIsNone(eval_run.measured_cost(
+            step_paid + '\n{"type":"step_finish","part":{"id":"c","tokens":{"input":1,"output":1}}}'))
+
+    def test_usd_zero_only_for_confirmed_free_model(self):
+        self.assertEqual(eval_run.measured_usd("", "opencode/demo-free"), 0.0)
+        self.assertEqual(eval_run.measured_usd("", "openrouter/demo:free"), 0.0)
+        self.assertEqual(eval_run.measured_usd("", "basalt/qwen4-35b-a3b"), 0.0)
+        self.assertIsNone(eval_run.measured_usd("", "agent"))
+        self.assertIsNone(eval_run.measured_usd("", None))
+        self.assertEqual(eval_run.measured_usd(
+            '{"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.02}}', "agent"), 0.02)
+        partial = "\n".join([
+            '{"type":"step_finish","part":{"id":"a","tokens":{"input":1,"output":1},"cost":0.01}}',
+            '{"type":"step_finish","part":{"id":"b","tokens":{"input":1,"output":1}}}',
+        ])
+        self.assertIsNone(eval_run.measured_usd(partial, "opencode/demo-free"))
+        with tempfile.TemporaryDirectory() as work:
+            registry = Path(work) / "registry.json"
+            registry.write_text(json.dumps({"openrouter_free": ["vendor/free-model"]}), encoding="utf-8")
+            self.assertEqual(eval_run.measured_usd("", "openrouter/vendor/free-model", registry), 0.0)
+            self.assertIsNone(eval_run.measured_usd("", "vendor/paid-model", registry))
+
+    def test_cache_hit_ratio_requires_known_input_and_cache(self):
+        step = ('{"type":"step_finish","part":{"id":"a","tokens":'
+                '{"input":100,"output":5,"cache":{"read":100,"write":0}}}}')
+        self.assertEqual(eval_run.measured_cache_ratio(step), 0.5)
+        self.assertIsNone(eval_run.measured_cache_ratio(
+            '{"type":"step_finish","part":{"id":"a","tokens":{"input":100,"output":5}}}'))
+        summary = ('{"usage":{"prompt_tokens":100,"completion_tokens":5,'
+                    '"prompt_tokens_details":{"cached_tokens":40}}}')
+        self.assertEqual(eval_run.measured_cache_ratio(summary), 0.4)
+        self.assertIsNone(eval_run.measured_cache_ratio(
+            '{"usage":{"input_tokens":100,"output_tokens":5}}'))
+        self.assertIsNone(eval_run.measured_cache_ratio(
+            '{"type":"step_finish","part":{"id":"a","tokens":'
+            '{"input":0,"output":0,"cache":{"read":0,"write":0}}}}'))
+
+    def test_resource_counter_format(self):
+        self.assertEqual(eval_run.format_resources(None, None, None, 123),
+                         "tokens=unknown cache=unknown usd=unknown elapsed_ms=123")
+        self.assertEqual(eval_run.format_resources((10, 5), (100, 20), 0.0, 1000),
+                         "tokens=10/5 cache=100/20 usd=0 elapsed_ms=1000")
+        self.assertEqual(eval_run.format_resources((1, 2), (0, 0), 0.001234, 0),
+                         "tokens=1/2 cache=0/0 usd=0.001234 elapsed_ms=0")
+
+    def test_run_writes_cache_ratio_usd_and_prints_resources(self):
+        events = "\n".join([
+            '{"type":"text","part":{"type":"text","text":"answer"}}',
+            '{"type":"step_finish","part":{"id":"s1","tokens":'
+            '{"input":100,"output":5,"cache":{"read":100,"write":0}}}}',
+            '{"type":"step_finish","part":{"id":"s2","tokens":'
+            '{"input":100,"output":5,"cache":{"read":100,"write":0}}}}',
+        ])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            fake = mock.Mock(return_value=(events, "", 0, 1, False))
+            with mock.patch.multiple(eval_run, ROOT=root, SKILLS=root / "skills",
+                                      RESULTS=root / "results", TRACES=root / "traces",
+                                      STATS=root / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print") as printed:
+                status = eval_run.main(["run", "demo", "--run", "--model",
+                                         "opencode/demo-free", "--max-cases", "1"])
+            self.assertEqual(status, 0)
+            trace = json.loads(next((root / "traces").glob("*.jsonl")).read_text(encoding="utf-8"))
+            self.assertEqual(trace["tokens_in"], 200)
+            self.assertEqual(trace["tokens_out"], 10)
+            self.assertEqual(trace["cache_read_tokens"], 200)
+            self.assertEqual(trace["cache_write_tokens"], 0)
+            self.assertEqual(trace["cache_hit_ratio"], 0.5)
+            self.assertEqual(trace["usd"], 0.0)
+            self.assertEqual(trace["elapsed_ms"], 1000)
+            record = json.loads(next((root / "results").glob("*/*.json")).read_text(encoding="utf-8"))
+            self.assertEqual(record["cache_hit_ratio"], 0.5)
+            self.assertEqual(record["usd"], 0.0)
+            self.assertEqual(record["elapsed_ms"], 1000)
+            output = "\n".join(call.args[0] for call in printed.call_args_list
+                                if call.args and isinstance(call.args[0], str))
+            self.assertRegex(output, r"tokens=200/10 cache=200/0 usd=0 elapsed_ms=1000")
+
+    def test_unknown_resources_are_not_zero(self):
+        events = "\n".join([
+            '{"type":"text","part":{"type":"text","text":"answer"}}',
+            '{"type":"step_finish","part":{"id":"s1","tokens":{"input":10,"output":2}}}',
+        ])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            fake = mock.Mock(return_value=(events, "", 0, 1, False))
+            with mock.patch.multiple(eval_run, ROOT=root, SKILLS=root / "skills",
+                                      RESULTS=root / "results", TRACES=root / "traces",
+                                      STATS=root / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print") as printed:
+                status = eval_run.main(["run", "demo", "--run", "--model",
+                                         "agent", "--max-cases", "1"])
+            self.assertEqual(status, 0)
+            trace = json.loads(next((root / "traces").glob("*.jsonl")).read_text(encoding="utf-8"))
+            self.assertNotIn("cache_read_tokens", trace)
+            self.assertIsNone(trace["cache_hit_ratio"])
+            self.assertIsNone(trace["usd"])
+            record = json.loads(next((root / "results").glob("*/*.json")).read_text(encoding="utf-8"))
+            self.assertIsNone(record["cache_read_tokens"])
+            self.assertIsNone(record["cache_hit_ratio"])
+            self.assertIsNone(record["usd"])
+            output = "\n".join(call.args[0] for call in printed.call_args_list
+                                if call.args and isinstance(call.args[0], str))
+            self.assertRegex(output, r"tokens=10/2 cache=unknown usd=unknown elapsed_ms=1000")
 
 
 if __name__ == "__main__":

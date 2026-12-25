@@ -25,7 +25,9 @@ REQUIRED = {
 }
 GATES = {"ok", "fail", "skip"}
 OUTCOMES = {"continue", "done", "blocked", "budget"}
-OPTIONAL_LISTS = {"skills_loaded", "skills_expected"}
+OPTIONAL_LISTS = {"skills_loaded", "skills_expected", "files_loaded", "files_examined"}
+OPTIONAL_COUNTERS = {"cache_read_tokens", "cache_write_tokens"}
+OPTIONAL_NUMBERS = {"cache_hit_ratio", "usd"}
 
 
 def check_file(path):
@@ -50,9 +52,19 @@ def check_file(path):
                 errors.append(f"{path}:{no}: {key} должен быть строкой")
         if "usage_known" in rec and type(rec["usage_known"]) is not bool:
             errors.append(f"{path}:{no}: usage_known must be boolean")
-        for field in ("owner_returns", "spec_answers", "elapsed_ms"):
+        for field in ("owner_returns", "spec_answers", "elapsed_ms", "tool_calls"):
             if field in rec and (type(rec[field]) is not int or rec[field] < 0):
                 errors.append(f"{path}:{no}: invalid counter {field}")
+        for field in OPTIONAL_COUNTERS:
+            if field in rec and (type(rec[field]) is not int or rec[field] < 0):
+                errors.append(f"{path}:{no}: invalid cache counter {field}")
+        for field in OPTIONAL_NUMBERS:
+            if field in rec and rec[field] is not None:
+                value = rec[field]
+                if type(value) not in (int, float) or isinstance(value, bool) or value < 0:
+                    errors.append(f"{path}:{no}: invalid number {field}")
+                elif field == "cache_hit_ratio" and value > 1:
+                    errors.append(f"{path}:{no}: cache_hit_ratio must be 0..1")
         if "gate" in rec and (not isinstance(rec["gate"], str) or rec["gate"] not in GATES):
             errors.append(f"{path}:{no}: gate={rec['gate']!r} не из {sorted(GATES)}")
         if "outcome" in rec and (not isinstance(rec["outcome"], str) or rec["outcome"] not in OUTCOMES):

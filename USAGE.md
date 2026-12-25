@@ -2,9 +2,13 @@
 
 ## Moving a project
 
+After the interview, list confirmed risks in a local JSON file, for example `{"risks":["frontend","film"],"include":["copywriting"],"exclude":["web-design-guidelines"]}`. Choose from frontend, backend, cli, film, motion, ai, devops, performance, security and rust. Both skill overrides are optional. Preview with `hachi pack risks.json`. Use the same input for `hachi new my-store auto risks.json` or `hachi init <empty-directory> auto risks.json`. The lock records the selected resources and reasons. Unknown risks and missing required skills stop creation.
+
 `hachi new my-store` and `hachi init <empty-directory>` include five core skills with their evaluation cases. Append `full` for the complete skill library, roles, rules and domain cards, or `minimal` for the bare starter. Move the entire folder including `.agents` and `.hachi`. Open the project and ask the assistant to read AGENTS.md. Local skill discovery depends on the client. A client can always read the selected SKILL.md directly.
 
 Run `pwsh -NoProfile -File hooks/verify.ps1` from the new root to check the snapshot. Its version and hashes live in `.hachi/lock.json`. These detect changed files, not malicious replacements of the lock itself. There is no background sync. Keep project-specific additions separate and compare against a fresh starter before upgrading. The Hachinosu CLI and model runtimes remain separate installations.
+
+For core and full copies, confirm that both `.agents/skills` and `.hachi/lock.json` arrived. Keep the `Hachinosu profile` line in AGENTS.md so verification can detect the loss of both hidden directories. Open the copy as its own workspace in a fresh chat. Edits stay local to each copy. Chat history and client settings are separate.
 
 The local dashboard reports elapsed time and token coverage. A dash means unknown. A successful response without a judge gets a skipped quality gate. Worker and judge usage are included only when both report valid counters.
 

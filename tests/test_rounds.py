@@ -19,6 +19,31 @@ class RoundsTest(unittest.TestCase):
             with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=raw)):
                 self.assertFalse(rounds.wait_for("one", 10))
 
+    def test_linked_detects_reparse_and_real_junction(self):
+        import os
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            target = root / "target"
+            target.mkdir()
+            plain = target / "file.txt"
+            plain.write_text("x", encoding="utf-8")
+            self.assertFalse(rounds._linked(plain))
+            with mock.patch.object(rounds.os, "lstat",
+                                   return_value=SimpleNamespace(st_mode=0, st_file_attributes=0x400)):
+                self.assertTrue(rounds._linked(plain))
+            if os.name == "nt":
+                junction = root / "link"
+                made = subprocess.run(
+                    ["cmd", "/d", "/s", "/c", "mklink", "/J", str(junction), str(target)],  # approval-scan: allow cmd-shell - NTFS junction fixture
+                    capture_output=True, text=True, encoding="utf-8", errors="replace")
+                self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+                try:
+                    self.assertTrue(rounds._linked(junction / "file.txt"))
+                finally:
+                    junction.rmdir()
+                self.assertTrue(plain.exists())
+
     def test_missing_usage_is_not_zero(self):
         row = dict(gate="ok", outcome="done", tokens_in=0, tokens_out=0, usage_known=False)
         self.assertEqual(dict(rounds.metrics([row]))["Измерено токенов"], "—")

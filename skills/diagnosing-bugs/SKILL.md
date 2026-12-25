@@ -1,6 +1,6 @@
 ---
 name: diagnosing-bugs
-resources: [scripts]
+resources: [scripts, references]
 description: Diagnosis loop for hard bugs and performance regressions. Use when the user says "diagnose"/"debug this", or reports something broken/throwing/failing/slow.
 ---
 
@@ -107,6 +107,17 @@ Tool preference:
 1. **Debugger / REPL inspection** if the env supports it. One breakpoint beats ten logs.
 2. **Targeted logs** at the boundaries that distinguish hypotheses.
 3. Never "log everything and grep".
+
+### Debugger evidence when the host exposes debugger tools
+
+Source: "Teaching a New Dog Old Tricks: Give the Agent a Debugger", Anton Arhipov (JetBrains, Devoxx, 06.10.2026, https://www.youtube.com/watch?v=rk22mStXsGU; local transcript `inbox\transcribers\md\rk22mStXsGU.md`).
+
+- Prefer a debugger protocol/MCP endpoint over inserting print statements when the IDE/host provides one. The skill should be a recipe with explicit procedures, tool order and protective barriers, not just a bag of debugger commands.
+- Use **non-suspending log points** for evidence: they evaluate an expression and record the value plus stack trace without pausing the program, work in libraries and code you cannot edit, and are removed after collection.
+- Know the breakpoint types: statement, method (catches implementations and runtime-generated proxies/wildcards), interface method (instruments implementations), and **breakpoint dependencies** (a non-suspending breakpoint records that a branch was reached, then enables a conditional breakpoint).
+- For concurrency and flaky tests, use a thread-scoped suspend policy and "repeat until crash"; log points may make the race reproduce. Record the exact breakpoint/log-point configuration, evaluated values and stack trace as the evidence.
+- JetBrains IntelliJ IDEA / Air exposes `xdebug_*` through the IDE MCP server, usually behind the `execute_tool` router and the bundled `ij-debugger` skill. Remove only breakpoints with `owner=agent`; never remove the user's `owner=user` breakpoints. Full protocol and tool names: `references/jetbrains-debugger.md`.
+- Always clean up breakpoints/log points at the end; never claim a root cause without the captured stack trace or evaluated value.
 
 **Tag every debug log** with a unique prefix, e.g. `[DEBUG-a4f2]`. Cleanup at the end becomes a single grep. Untagged logs survive; tagged logs die.
 

@@ -25,6 +25,7 @@ node_modules/
 *.sqlite*
 *.db
 *.jsonl
+!/evals/golden/cases.jsonl
 .env
 .env.*
 !.env.example

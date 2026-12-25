@@ -19,6 +19,12 @@ import re
 import sys
 from pathlib import Path
 
+_TOOLS = str(Path(__file__).resolve().parent)
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import skills_security
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -114,6 +120,13 @@ def main():
     if requested:
         print("Unknown skill")
         return 2
+    audit = skills_security.audit_skills(ROOT)
+    for finding in audit["findings"]:
+        message = f"{finding['rule']}: {finding['path']}:{finding['line']}: {finding['message']}"
+        if finding["severity"] == "FAIL":
+            errors.append(message)
+        else:
+            warnings.append(message)
     if no_anti:
         warnings.append(f"анти-триггер не найден у {len(no_anti)} скиллов (пример: {', '.join(no_anti[:5])})")
     for message in warnings:

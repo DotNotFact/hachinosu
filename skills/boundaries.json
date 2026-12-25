@@ -24,6 +24,7 @@
   "mcp-builder": "Not for calling an existing MCP tool.",
   "merge-queue-captain": "Не использовать для локальной правки без слияния.",
   "motion-craft-lite": "Не использовать для статической таблицы без движения.",
+  "ui-motion": "Не использовать для моушн-роликов, видео и статического UI без движения.",
   "pdf": "Not for plain text tasks without a PDF.",
   "pptx": "Not for a single web page without slides.",
   "pr": "Not for merging or deploying a change.",

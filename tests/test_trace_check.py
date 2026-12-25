@@ -61,6 +61,20 @@ class TraceCheckTest(unittest.TestCase):
             path = self.write(Path(td), [json.dumps(bad)])
             self.assertEqual(run(path).returncode, 1)
 
+    def test_optional_cache_and_cost_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            good = dict(GOOD, cache_read_tokens=100, cache_write_tokens=0,
+                        cache_hit_ratio=0.5, usd=0.0)
+            path = self.write(Path(td), [json.dumps(good)])
+            self.assertEqual(run(path).returncode, 0)
+            nulls = dict(GOOD, cache_hit_ratio=None, usd=None)
+            path = self.write(Path(td), [json.dumps(nulls)])
+            self.assertEqual(run(path).returncode, 0)
+            for bad in (dict(good, cache_read_tokens=-1), dict(good, cache_hit_ratio=1.5),
+                        dict(good, usd=-1)):
+                path = self.write(Path(td), [json.dumps(bad)])
+                self.assertEqual(run(path).returncode, 1)
+
     def test_empty_file_passes(self):
         with tempfile.TemporaryDirectory() as td:
             path = self.write(Path(td), [])

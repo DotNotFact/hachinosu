@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 import re
 import runpy
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -21,6 +24,27 @@ class HachiTests(unittest.TestCase):
             self.assertIn("hachi " + name, guide)
         for folder in (ROOT, ROOT / "templates/starter"):
             self.assertFalse(list((folder / ".github/workflows").glob("*.y*ml")))
+
+    def test_check_command_runs_tier_runner_help(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("PowerShell 7 required")
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-File", str(ROOT / "tools/hachi.ps1"), "check", "--help"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("--tier", proc.stdout)
+        self.assertIn("tier_runner", proc.stdout)
+
+    def test_skills_check_imports_without_tools_on_sys_path(self):
+        code = ("import runpy, sys; "
+                "sys.path = [p for p in sys.path if 'hachinosu' not in p.lower()]; "
+                "runpy.run_path('tools/skills-check.py')")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c", code], cwd=ROOT,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_summary_never_prints_untrusted_fields(self):
         with tempfile.TemporaryDirectory() as work:

@@ -21,7 +21,9 @@ CLI:
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -47,6 +49,11 @@ RULES = (
     ("kill-process", "HIGH", r"\b(Stop-Process|taskkill|killall|pkill)\b|\bkill\s+-9\b"),
     ("delete-tree", "HIGH", r"\b(del|erase|rd|rmdir)\s+[^\n]*/s\b"),
     ("pipe-to-shell", "HIGH", r"\b(curl|wget|Invoke-WebRequest|iwr)\b[^\n|]*\|\s*(sh|bash|iex|Invoke-Expression)\b"),
+    ("subprocess-shell-true", "HIGH", r"\bshell\s*=\s*True\b"),
+    ("os-system", "HIGH", r"\bos\.system\s*\("),
+    ("os-popen", "HIGH", r"\bos\.popen\s*\("),
+    ("invoke-expression", "HIGH", r"\b(?:Invoke-Expression|iex)\b"),
+    ("cmd-shell", "MED", r"\bcmd(?:\.exe)?\b[^\n]{0,40}?/c\b"),
     ("exec-policy-bypass", "HIGH", r"Set-ExecutionPolicy\b[^\n]*(Bypass|Unrestricted)"),
     ("disk-destroy", "HIGH", r"\b(Format-Volume|Clear-Disk|diskpart)\b"),
     ("mkfs-dd", "HIGH", r"\bmkfs(\.\w+)?\b|\bdd\b[^\n]*\bof=/dev/"),
@@ -57,48 +64,96 @@ RULES = (
     ("hooks-bypass", "MED", r"--no-verify\b"),
 )
 
-ALLOW = re.compile(r"approval-scan:\s*allow\s+([\w-]+(?:\s+[\w-]+)*)", re.IGNORECASE)
+ALLOW = re.compile(r"approval-scan:\s*allow\s+(.*)$", re.IGNORECASE)
+ALLOW_COMMENT = re.compile(r"#\s*approval-scan:\s*allow\b.*$", re.IGNORECASE)
 
 
 def allowed_rules(line):
     tokens = []
     for match in ALLOW.finditer(line):
-        tokens.extend(match.group(1).split())
+        segment = match.group(1)
+        if " - " in segment:
+            segment = segment.split(" - ", 1)[0]
+        tokens.extend(segment.split())
     return {t.lower() for t in tokens if re.fullmatch(r"[a-z][\w-]*", t)}
 
 
-def scan_text(text):
+def decode_script(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        text = data.decode("utf-8")
+    if "\x00" in text:
+        raise ValueError("binary content")
+    return text
+
+
+def scan_text(text, untrusted=False):
     findings = []
     for number, line in enumerate(text.splitlines(), 1):
-        allowed = allowed_rules(line)
+        allowed = set() if untrusted else allowed_rules(line)
+        scan_line = line if untrusted else ALLOW_COMMENT.sub("", line)
         for rule, level, pattern in RULES:
             if rule.lower() in allowed:
                 continue
-            if re.search(pattern, line, re.IGNORECASE):
+            if re.search(pattern, scan_line, re.IGNORECASE):
                 findings.append({"line": number, "rule": rule, "level": level,
                                  "snippet": line.strip()[:120]})
     return findings
 
 
-def scan_file(path):
+def scan_file(path, untrusted=False):
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
     except OSError as exc:
         raise SystemExit(f"approval-scan: не прочитать {path}: {exc}")
-    return [dict(finding, file=str(path)) for finding in scan_text(text)]
+    try:
+        text = decode_script(data)
+    except UnicodeDecodeError:
+        return [{"file": str(path), "line": 1, "rule": "unreadable-encoding", "level": "HIGH",
+                 "snippet": "file is not valid UTF-8/UTF-16"}]
+    except ValueError:
+        return [{"file": str(path), "line": 1, "rule": "binary-content", "level": "HIGH",
+                 "snippet": "NUL byte in script"}]
+    return [dict(finding, file=str(path)) for finding in scan_text(text, untrusted=untrusted)]
 
 
-def iter_files(root):
+def _is_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def iter_files(root, untrusted=False):
     me = Path(__file__).resolve()
+    root = Path(root)
     if root.is_file():
         if root.suffix.lower() in EXTENSIONS and root.resolve() != me:
             yield root
         return
-    for path in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
-            continue
-        if path.is_file() and path.suffix.lower() in EXTENSIONS and path.resolve() != me:
-            yield path
+    if not root.is_dir():
+        return
+    for current, dirs, names in os.walk(root, followlinks=False):
+        base = Path(current)
+        keep = []
+        for name in sorted(dirs):
+            candidate = base / name
+            if _is_reparse(candidate) or name == ".git":
+                continue
+            if not untrusted and name in SKIP_DIRS:
+                continue
+            keep.append(name)
+        dirs[:] = keep
+        for name in sorted(names):
+            path = base / name
+            if _is_reparse(path):
+                continue
+            if path.suffix.lower() in EXTENSIONS and path.resolve() != me:
+                yield path
 
 
 def main(argv):
@@ -108,6 +163,8 @@ def main(argv):
     parser.add_argument("--strict", action="store_true", help="MED тоже валит проверку")
     parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
     parser.add_argument("--quiet", action="store_true", help="только находки и итог")
+    parser.add_argument("--untrusted", action="store_true",
+                        help="игнорировать inline allow-комментарии (для недоверенных скиллов)")
     args = parser.parse_args(argv[1:])
 
     roots = [Path(p) for p in args.paths] or [ROOT]
@@ -116,22 +173,27 @@ def main(argv):
             print(f"approval-scan: путь не найден: {root}", file=sys.stderr)
             return 2
 
-    findings, files = [], 0
+    findings, files, skipped = [], 0, []
     for root in roots:
-        for path in iter_files(root):
+        if root.is_file() and root.suffix.lower() not in EXTENSIONS:
+            skipped.append(str(root))
+        for path in iter_files(root, untrusted=args.untrusted):
             files += 1
-            findings.extend(scan_file(path))
+            findings.extend(scan_file(path, untrusted=args.untrusted))
 
     high = [f for f in findings if f["level"] == "HIGH"]
     med = [f for f in findings if f["level"] == "MED"]
 
     if args.json:
-        print(json.dumps({"files": files, "findings": findings}, ensure_ascii=False, indent=1))
+        print(json.dumps({"files": files, "findings": findings, "skipped": skipped},
+                          ensure_ascii=False, indent=1))
     else:
         if not args.quiet:
             for finding in findings:
                 print(f"{finding['file']}:{finding['line']}: {finding['level']}: "
                       f"{finding['rule']}: {finding['snippet']}")
+        for name in skipped:
+            print(f"approval-scan: пропущен не-скриптовый файл: {name}", file=sys.stderr)
         print(f"approval-scan: файлов {files}, находок HIGH {len(high)}, MED {len(med)}")
 
     if high or (args.strict and med):

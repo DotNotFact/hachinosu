@@ -14,11 +14,16 @@ Usage:
       -- python test.py
 """
 
+import os
+import re
+import shlex
+import shutil
 import subprocess
 import socket
 import time
 import sys
 import argparse
+
 
 def is_server_ready(port, timeout=30):
     """Wait for server to be ready by polling the port."""
@@ -30,6 +35,37 @@ def is_server_ready(port, timeout=30):
         except (socket.error, ConnectionRefusedError):
             time.sleep(0.5)
     return False
+
+
+def parse_server_command(text):
+    """Parse a server command without a shell.
+
+    Supports an optional leading ``cd <dir> &&`` (returns cwd) and rejects
+    shell operators; the command itself is split with shlex and executed with
+    shell=False. This keeps the script safe to audit and to run from skills.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty --server command")
+    command = text.strip()
+    cwd = None
+    match = re.match(r"^cd\s+(.+?)\s*&&\s*(.+)$", command)
+    if match:
+        cwd = match.group(1).strip().strip('"\'')
+        command = match.group(2).strip()
+    if re.search(r"(?:&&|\|\||[;|<>`]|\$\()", command):
+        raise ValueError("shell operators are not allowed in --server; use 'cd <dir> && <command>' or a plain command")
+    argv = shlex.split(command, posix=True)
+    if not argv:
+        raise ValueError("empty --server command")
+    resolved = shutil.which(argv[0])
+    if not resolved:
+        raise ValueError(f"command not found: {argv[0]}")
+    argv[0] = resolved
+    if cwd:
+        cwd = os.path.abspath(os.path.expanduser(cwd))
+        if not os.path.isdir(cwd):
+            raise ValueError(f"server directory not found: {cwd}")
+    return argv, cwd
 
 
 def main():
@@ -56,19 +92,24 @@ def main():
 
     servers = []
     for cmd, port in zip(args.servers, args.ports):
-        servers.append({'cmd': cmd, 'port': port})
+        try:
+            argv, cwd = parse_server_command(cmd)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+        servers.append({'argv': argv, 'cwd': cwd, 'port': port, 'label': cmd})
 
     server_processes = []
 
     try:
         # Start all servers
         for i, server in enumerate(servers):
-            print(f"Starting server {i+1}/{len(servers)}: {server['cmd']}")
+            print(f"Starting server {i+1}/{len(servers)}: {server['label']}")
 
-            # Use shell=True to support commands with cd and &&
             process = subprocess.Popen(
-                server['cmd'],
-                shell=True,
+                server['argv'],
+                cwd=server['cwd'],
+                shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE
             )

@@ -1,0 +1,31 @@
+# Hachinosu check tiers (HN-05 / #99).
+# Read by tools/tier_runner.py via tomllib; commands are argv lists (shell=False).
+# No hosted CI and no paid model calls: all checks are local.
+schema = 1
+
+[tier.0]
+budget_s = 180
+on = ["agent_step"]
+checks = [
+  { id = "syntax", cmd = ["python", "-m", "compileall", "-q", "tools", "tests"] },
+  { id = "slop",   cmd = ["python", "tools/slop_gate.py", "{base}"] },
+  { id = "unit",   cmd = ["python", "tools/affected.py", "--base", "{base}", "--run"] },
+]
+
+[tier.1]
+budget_s = 600
+on = ["task_complete", "pre_push"]
+includes = [0]
+checks = [
+  { id = "unit",    cmd = ["python", "-m", "unittest", "discover", "-s", "tests", "-q"] },
+  { id = "harness", cmd = ["pwsh", "-NoProfile", "-File", "tools/hachi.ps1", "verify"] },
+]
+
+[tier.2]
+budget_s = 3600
+on = ["nightly", "release", "model_change"]
+includes = [1]
+checks = [
+  { id = "evals",    cmd = ["python", "tools/eval-run.py", "handoff", "--repeat", "5"] },
+  { id = "mutation", cmd = ["python", "tests/mutation.py", "--strict"] },
+]

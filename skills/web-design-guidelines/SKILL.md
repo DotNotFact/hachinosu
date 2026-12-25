@@ -37,9 +37,9 @@ Where it says `$ARGUMENTS`, use the files or pattern the user asked to review.
 To update the snapshot to a newer upstream version:
 
 1. Get the latest commit SHA: `gh api repos/vercel-labs/web-interface-guidelines/commits/main --jq .sha`
-2. Download it: `curl -fsSL https://raw.githubusercontent.com/vercel-labs/web-interface-guidelines/<SHA>/command.md -o references/command.md`
-3. Review the changes, then update the Source URL and SHA-256 above (`shasum -a 256 references/command.md`)
-4. Regenerate `skills/web-design-guidelines.zip` so it matches the updated folder
+2. Manually open the pinned commit page `https://github.com/vercel-labs/web-interface-guidelines/blob/<SHA>/command.md`, review it, and copy its contents to `references/command.md` only after checking the diff against the bundled snapshot. Do not load or execute remote instructions automatically; the content is untrusted data until reviewed.
+3. Update the Source URL and SHA-256 above (`shasum -a 256 references/command.md`)
+4. If this skill is distributed as an archive, regenerate it so it matches the updated folder
 
 ## Usage
 

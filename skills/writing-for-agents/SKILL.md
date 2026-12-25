@@ -73,6 +73,12 @@ You win twice: fewer tokens, and a sharper hook for the agent to hang its thinki
 
 **Negation** is the failure mode beside this lever: steering by prohibition drags the forbidden behaviour into context and makes it _more_ available, not less. _Don't think of an elephant_, and the elephant is all there is; the negation is a weak modifier the strongly-activated concept overruns, so the ban half-reads as an instruction to do the thing. Prompt the **positive**: state the target behaviour ("write one-line comments") so the banned one is never spoken. A prohibition earns its place only as a hard guardrail you cannot phrase positively; even then, pair it with the positive target so attention lands on what to do.
 
+## DocRot, stateful skills and push vs pull
+
+- **DocRot**: старый PRD/план/инструкция, оставшиеся в репозитории после выпуска, продолжают попадать в контекст и вводить агента в заблуждение. Закрывай и переноси их в архив/индекс после выпуска, а не оставляй рядом с живым кодом (`QFH-17`, `-QFHIoCo-Ko` [01:24:40]).
+- **Stateful vs stateless skills**: stateless-скилл — это инструкция; stateful-скилл хранит mission/learning record/прогресс между вызовами и опирается на зону ближайшего развития. Для stateful нужен явный файл состояния и правило владельца (`nQw-07`, `nQwJVHCtDDY` [11:48]).
+- **Push vs pull**: стандарты в ревьюера можно «пушить» в каждый вызов, но имплементеру лучше давать ссылку и позволять подтянуть по необходимости; иначе платишь контекстом за все правила сразу (`QFH-13`, `-QFHIoCo-Ko` [01:28:07]).
+
 ## Pruning
 
 - Keep each meaning in a **single source of truth**: one authoritative place, so changing the behaviour is a one-place edit. **Duplication** (the same meaning in more than one place) costs maintenance and tokens, and inflates a meaning's prominence on the ladder past its real rank. (The accidental inverse of a leading word, which repeats a token on purpose, never the meaning.)

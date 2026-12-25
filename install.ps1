@@ -9,6 +9,22 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $skills = @(Get-ChildItem -LiteralPath (Join-Path $root 'skills') -Directory | Sort-Object Name)
 if (-not $skills) { throw 'Не найдены скиллы для установки.' }
+$skillsCheck = Join-Path $root 'tools\skills-check.py'
+$approvalScan = Join-Path $root 'tools\approval-scan.py'
+foreach ($required in @($skillsCheck, $approvalScan)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Не найден ${required}: установка отменена."
+    }
+}
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $python -or $python -like '*WindowsApps*') {
+    $python = (Get-Command python3 -ErrorAction SilentlyContinue).Source
+}
+if (-not $python) { throw 'python не найден: невозможно проверить skills перед установкой.' }
+& $python -B -X utf8 $skillsCheck --strict
+if ($LASTEXITCODE -ne 0) { throw 'skills-check не пройден: установка отменена.' }
+& $python -B -X utf8 $approvalScan --untrusted (Join-Path $root 'skills')
+if ($LASTEXITCODE -ne 0) { throw 'approval-scan не пройден: установка отменена.' }
 $base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HomeDirectory)
 $targets = @()
 if ($Harness -in @('all', 'claude')) { $targets += Join-Path $base '.claude/skills' }

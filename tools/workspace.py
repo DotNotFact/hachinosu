@@ -48,13 +48,91 @@ def check_path(path):
 
 
 CORE = {"grill-me", "grill-with-docs", "diagnosing-bugs", "review", "verification-before-completion"}
+STARTER = """.devcontainer/devcontainer.json .githooks/pre-commit
+.gitignore AGENTS.md docs/.gitkeep hooks/verify.ps1 inbox/.gitkeep rules/.gitkeep
+skills/.gitkeep state/journal.md tests/test_starter.py""".split()
+
+
+# Confirmed risks from the interview. Free text in plan() stays advisory.
+RISKS = {
+    "frontend": ("frontend-design", "web-design-guidelines webapp-testing uix-consistency",
+                 "domains/frontend.md agents/ui-reviewer.md rules/uix-consistency.md rules/visual-loop.md"),
+    "backend": ("domain-modeling", "schema security-audit", "domains/backend.md agents/architect.md"),
+    "cli": ("test-authoring", "diagnosing-bugs", "rules/bash.md agents/test-runner.md"),
+    "film": ("motion-craft-lite", "proof-of-work", "domains/film.md agents/motion-critic.md rules/visual-loop.md"),
+    "motion": ("motion-craft-lite", "webapp-testing", "domains/motion.md rules/visual-loop.md"),
+    "ai": ("eval-runner", "prompt-hygiene", "domains/ai.md agents/eval-critic.md"),
+    "devops": ("security-sandbox", "using-git-worktrees", "domains/devops.md rules/approvals.md"),
+    "performance": ("test-authoring", "diagnosing-bugs", "domains/performance.md agents/perf-reviewer.md"),
+    "security": ("security-sandbox", "security-audit", "rules/approvals.md agents/auditor.md"),
+    "rust": ("rust-best-practices", "rust-testing", "agents/code-reviewer.md"),
+}
+
+
+def selection(spec):
+    if not isinstance(spec, dict) or set(spec) - {"risks", "include", "exclude"}:
+        raise ValueError("expected risks, include and exclude only")
+    for values in spec.values():
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError("use arrays of names")
+    risks = set(spec.get("risks", []))
+    include, exclude = (set(spec.get(k, [])) for k in ("include", "exclude"))
+    if not risks or risks - RISKS.keys():
+        raise ValueError(f"uncovered risks {sorted(risks - RISKS.keys())}, choose from {sorted(RISKS)}")
+    index = ROOT / "templates/skill-pack.json"
+    check_path(index)
+    pinned = json.loads(index.read_text(encoding="utf-8"))
+    available = {p.split("/")[1] for p in pinned if p.startswith("skills/") and p.endswith("/SKILL.md")}
+    reasons = {"verification-before-completion": ["verification"]}
+    required = set(reasons) | include
+    resources = {"rules/verification.md"}
+    for risk in sorted(risks):
+        primary, optional, paths = RISKS[risk]
+        required.add(primary)
+        resources.update(paths.split())
+        for skill in [primary, *optional.split()]:
+            reasons.setdefault(skill, []).append(risk)
+    for skill in include:
+        reasons.setdefault(skill, []).append("include")
+    for skill, dependency in (("proof-of-work", "claims-check"), ("claims-check", "evidence-first")):
+        if skill in reasons and skill not in exclude:
+            required.add(dependency)
+            reasons.setdefault(dependency, []).append(skill)
+    unknown = (reasons.keys() | exclude) - available
+    if unknown or resources - pinned.keys():
+        raise ValueError(f"missing pack entries: {sorted(unknown | (resources - pinned.keys()))}")
+    if required & exclude:
+        raise ValueError(f"cannot exclude required skills: {sorted(required & exclude)}")
+    skills = sorted(reasons.keys() - exclude)
+    return {"profile": "auto", "skills": skills, "resources": sorted(resources),
+            "reasons": {s: reasons[s] for s in skills}, "excluded": sorted(exclude),
+            "risks": sorted(risks), "starter": STARTER}
+
+
+def parse_profile(args):
+    if not args:
+        return "core"
+    if len(args) == 1 and args[0] in ("core", "full", "minimal"):
+        return args[0]
+    if len(args) == 2 and args[0] == "auto":
+        path = Path(args[1]).absolute()
+        check_path(path)
+        if not path.is_file() or path.stat().st_size > 65536:
+            raise ValueError("expected a local risk list up to 64 KiB")
+        return selection(json.loads(path.read_text(encoding="utf-8-sig")))
+    raise ValueError("choose core, full, minimal or auto <risks.json>")
 
 
 def project_pack(profile):
+    selected = profile if isinstance(profile, dict) else None
+    if selected is not None:
+        profile = "auto"
     if profile == "minimal":
         return {}
-    if profile not in ("core", "full"):
+    if selected is None and profile not in ("core", "full"):
         raise ValueError("choose core, full or minimal")
+    wanted = set(selected["skills"]) if selected else CORE
+    resources = set(selected["resources"]) if selected else {"rules/verification.md"}
     index = ROOT / "templates/skill-pack.json"
     check_path(index)
     pinned = json.loads(index.read_text(encoding="utf-8"))
@@ -67,8 +145,8 @@ def project_pack(profile):
         parts = path.split("/")
         if any(not item or item in (".", "..") or "\\" in item or ":" in item for item in parts):
             raise ValueError("unsafe skill pack path")
-        if profile == "core" and path not in {"VERSION", "LICENSE", "THIRD_PARTY.md","rules/verification.md"}:
-            if len(parts) < 3 or parts[0] != "skills" or parts[1] not in CORE:
+        if profile != "full" and path not in {"VERSION", "LICENSE", "THIRD_PARTY.md"} | resources:
+            if len(parts) < 3 or parts[0] != "skills" or parts[1] not in wanted:
                 continue
         if clean is None:
             source = ROOT / path
@@ -81,10 +159,12 @@ def project_pack(profile):
         target = (".agents/" if parts[0] == "skills" else ".hachi/") + path
         files[target] = data
     names = {path.split("/")[2] for path in files if path.endswith("/SKILL.md")}
-    if not CORE <= names or any(f".agents/skills/{s}/evals.md" not in files for s in names):
+    if not wanted <= names or any(f".agents/skills/{s}/evals.md" not in files for s in names):
         raise ValueError("incomplete skill pack")
     lock = {"profile": profile, "version": files[".hachi/VERSION"].decode().strip(),
             "skills": sorted(names), "files": {p: hashlib.sha256(b).hexdigest() for p,b in files.items()}}
+    if selected:
+        lock["selection"] = selected
     files[".hachi/lock.json"] = (json.dumps(lock, ensure_ascii=False, indent=2)+"\n").encode()
     files["CLAUDE.md"] = b"Read AGENTS.md first. Load relevant skills from .agents/skills/ on demand.\n"
     return files
@@ -106,16 +186,22 @@ def initialize(dest, template, allow_empty=True, profile="core"):
     if dest.exists() and (not allow_empty or not dest.is_dir() or any(dest.iterdir())):
         raise ValueError("choose a new or empty project folder")
     check_path(template)
-    if not (template / "AGENTS.md").is_file():
-        raise ValueError("starter unavailable")
-    for p in template.rglob("*"):
-        check_path(p)
+    for rel in STARTER:
+        check_path(template / rel)
+        if not (template / rel).is_file():
+            raise ValueError(f"starter unavailable: {rel}")
     pack = project_pack(profile)
-    def exclusive(source, target):
+    dest.mkdir(parents=True, exist_ok=allow_empty)
+    for rel in STARTER:
+        source, target = template / rel, dest / rel
+        check_path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
         with open(source, "rb") as src, open(target, "xb") as dst:
             shutil.copyfileobj(src, dst)
+            if rel == "AGENTS.md" and pack:
+                label = "auto" if isinstance(profile, dict) else profile
+                dst.write(f"\nHachinosu profile: {label} (.hachi/lock.json)\n".encode())
         shutil.copymode(source, target)
-    shutil.copytree(template, dest, dirs_exist_ok=allow_empty, copy_function=exclusive)
     for rel, data in pack.items():
         file = dest / rel
         check_path(file)
@@ -139,11 +225,22 @@ def audit(today):
 
 def main(args):
     match args:
-        case ["init", dest, *profile] if len(profile) <= 1:
-            print(initialize(Path(dest), ROOT / "templates/starter", profile=profile[0] if profile else "core"))
-        case ["new", name, *profile] if len(profile) <= 1:
+        case ["pack"] | ["new", _, "auto"] | ["init", _, "auto"]:
+            print(json.dumps({
+                "status": "needs_interview", "skill": "grill-me",
+                "question": "Что должен уметь пользователь в готовом проекте?",
+                "risks": sorted(RISKS),
+                "next": "После интервью запишите подтверждённые риски в risks.json и выполните hachi pack risks.json",
+                "example": {"risks": ["cli"]},
+            }, ensure_ascii=False, indent=2))
+            return 0 if args == ["pack"] else 2
+        case ["pack", path]:
+            print(json.dumps(parse_profile(["auto", path]), indent=2))
+        case ["init", dest, *profile]:
+            print(initialize(Path(dest), ROOT / "templates/starter", profile=parse_profile(profile)))
+        case ["new", name, *profile]:
             base = Path(os.environ.get("HACHI_PROJECTS", ROOT / "projects"))
-            print(create(name, base, ROOT / "templates/starter", *profile))
+            print(create(name, base, ROOT / "templates/starter", parse_profile(profile)))
         case ["plan", task]:
             print(json.dumps(plan(task)))
         case ["freshness"]:
@@ -151,7 +248,7 @@ def main(args):
             print(json.dumps(report))
             return 1 if report["due"] else 0
         case _:
-            raise ValueError("new <slug> | plan <task> | freshness")
+            raise ValueError("new <slug> | init <dir> | pack <risks.json> | plan <task> | freshness")
     return 0
 
 

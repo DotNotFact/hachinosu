@@ -3,6 +3,14 @@ import ast
 import difflib
 import hashlib
 import re
+import sys
+from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parent)
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from skill_context import load_skill
 
 
 def target(root, job, pin=False):
@@ -50,7 +58,10 @@ def propose(job, text, answer):
 
 def draft(supervisor, root, job):
     text, excerpt = target(root, job)
-    task = (f"Task: {job['goal']}\nPython excerpt:\n{excerpt}\n"
+    skill_note, loaded = load_skill(root, job["goal"])
+    if hasattr(supervisor, "files_loaded"):
+        supervisor.files_loaded.update(loaded)
+    task = (f"Task: {job['goal']}\n{skill_note}Python excerpt:\n{excerpt}\n"
             "Return ONLY replacement Python code for this exact excerpt. "
             "Preserve indentation and existing behavior outside the task. No Markdown. ")
     answers = supervisor.group([task + "Prefer a minimal diff.", task + "Check invalid inputs."])

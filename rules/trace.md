@@ -4,6 +4,8 @@
 
 - Прогоны дописываются в `state\traces\<YYYY-MM-DD>.jsonl`. Дирижёр атомарно сохраняет один файл на раунд по номеру контрольной точки. Расход при `usage_known=false` считается неизвестным.
 - Необязательные `skills_expected` и `skills_loaded` содержат независимые ожидаемый и наблюдаемый списки. `spec_answers` и `owner_returns` — неотрицательные целые по O14.
+- Ресурсные поля (необязательные): `cache_read_tokens` и `cache_write_tokens` — целые `>= 0` только из явных счётчиков провайдера (без счётчиков поля отсутствуют); `cache_hit_ratio` — `0..1` или `null` (`cache_read_tokens / input_total`, где `input_total` включает некэшированный вход и запись/чтение кэша, а для `prompt_tokens_details.cached_tokens` равен `prompt_tokens`); `usd` — число `>= 0` или `null`. Неизвестное значение не превращается в ноль: `usd=0` только при явном `cost=0` провайдера или подтверждённой нулевой цене бесплатной/локальной модели.
+- Счётчик ресурсов хода печатается как `tokens=… cache=… usd=… elapsed_ms=…` (неизвестное — `unknown`) в `tools\eval-run.py` после каждого кейса; те же значения пишутся в JSON следа и результаты. `tools\console_panel.py` показывает `cache`/`usd` или `?`. Ручная инспекция контекста OpenCode export — `hachi context <export> [--json] [--write-transcript out]` (`tools\context_inspect.py`), с записью редактируемой записи диалога только в новый файл.
 - Локально и только: следы в git не попадают (`.gitignore`). Промпты, содержимое файлов, секреты и личные пути в след не пишутся - только числа и короткие слаги.
 - Обязательные поля: `ts`, `session`, `task`, `round`, `model`, `tokens_in`, `tokens_out`, `gate`, `outcome`. Остальные - по схеме `wiki\observability.md`.
 - Проверка: `python tools\trace-check.py` (гейт валидирует следы, если они есть).

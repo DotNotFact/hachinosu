@@ -27,7 +27,7 @@ if ($py) {
     $h2 = (Get-FileHash -LiteralPath $indexPath -Algorithm SHA256).Hash
     if ($h1 -ne $h2) { Fail 'index.html устарел — пересобери (scripts\index.py); в git он не хранится, закоммить источник' }
   }
-  Remove-Item -LiteralPath $tmpIndex -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tmpIndex -Force -ErrorAction SilentlyContinue  # approval-scan: allow remove-force - cleanup temp
 }
 
 # 2) Ссылки карт: claims-check по всем картам сразу.
@@ -69,10 +69,28 @@ elseif ($py) {
   else { $result -match '^Ran ' }
 }
 
-# 6) Манифесты скиллов: ошибки валят гейт, предупреждения - нет (миграция постепенная).
+# 6) Манифесты и безопасность скиллов: ошибки и предупреждения валят гейт.
 if ($py) {
-  & $py "$root\tools\skills-check.py" *> $null
-  if ($LASTEXITCODE -ne 0) { Fail 'skills-check: ошибка манифеста скилла (python tools\skills-check.py)' }
+  & $py "$root\tools\skills-check.py" --strict *> $null
+  if ($LASTEXITCODE -ne 0) { Fail 'skills-check: ошибка манифеста/содержимого скилла (python tools\skills-check.py --strict)' }
+  $repin = Join-Path $root 'scripts\re-pin.py'
+  $exporter = Join-Path $root 'scripts\export-kit.py'
+  if (Test-Path -LiteralPath $exporter -PathType Leaf) {
+    if (-not (Test-Path -LiteralPath $repin -PathType Leaf)) {
+      Fail 'нет scripts\re-pin.py — проверка синхронности манифестов невозможна'
+    } else {
+      & $py $repin --check *> $null
+      if ($LASTEXITCODE -ne 0) { Fail 'манифесты не синхронизированы (python scripts\re-pin.py --check)' }
+    }
+  } else {
+    $manifestCheck = Join-Path $root 'tools\manifest-check.py'
+    if (-not (Test-Path -LiteralPath $manifestCheck -PathType Leaf)) {
+      Fail 'нет tools\manifest-check.py — проверка поставки невозможна'
+    } else {
+      & $py "$root\tools\manifest-check.py" --root $root *> $null
+      if ($LASTEXITCODE -ne 0) { Fail 'поставка не совпадает с templates\public\manifest.sha256 (python tools\manifest-check.py)' }
+    }
+  }
 }
 
 # 7) EVAL_CATALOG.md: пересоздать во временный файл и сравнить содержимое.
@@ -87,7 +105,7 @@ if ($py) {
     $h2 = (Get-FileHash -LiteralPath $catalog -Algorithm SHA256).Hash
     if ($h1 -ne $h2) { Fail 'EVAL_CATALOG.md устарел - пересобери (python tools\eval-catalog.py)' }
   }
-  Remove-Item -LiteralPath $tmpCatalog -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tmpCatalog -Force -ErrorAction SilentlyContinue  # approval-scan: allow remove-force - cleanup temp
 }
 
 # 8) Следы выполнения: если есть state\traces\*.jsonl - валидировать схему.
@@ -100,6 +118,23 @@ if ($py) {
 if ($py) {
   & $py "$root\tools\approval-scan.py" "$root\tools" "$root\scripts" "$root\hooks" "$root\tests" "$root\install.ps1" "$root\templates\starter" *> $null
   if ($LASTEXITCODE -ne 0) { Fail 'approval-scan: опасная команда HIGH (python tools\approval-scan.py tools scripts hooks tests)' }
+  & $py "$root\tools\approval-scan.py" --untrusted "$root\skills" *> $null
+  if ($LASTEXITCODE -ne 0) { Fail 'approval-scan: недоверенный код в skills (python tools\approval-scan.py --untrusted skills)' }
+}
+
+# 10) Стиль кода: пустой catch, маркеры незавершённого в новом коде, as unknown с baseline (tools\style-baseline.json).
+if ($py) {
+  $styleGate = Join-Path $root 'tools\style_gate.py'
+  if (-not (Test-Path -LiteralPath $styleGate -PathType Leaf)) {
+    Fail 'нет tools\style_gate.py — проверка стиля невозможна'
+  } else {
+    $styleArgs = @('-B', '-X', 'utf8', $styleGate, '--root', "$root", '--baseline', "$root\tools\style-baseline.json")
+    if (Test-Path -LiteralPath (Join-Path $root 'scripts\export-kit.py') -PathType Leaf) {
+      $styleArgs += @('--base', 'HEAD')
+    }
+    & $py @styleArgs *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'style-gate: нарушение стиля или ошибка гейта (python tools\style_gate.py --base HEAD)' }
+  }
 }
 
 if ($py) {

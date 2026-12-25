@@ -51,7 +51,7 @@ provenance: перенесён из <источник>
 - Манифест описывает, что скилл несёт; синхронизация и установка не сносят немаркированное.
 - Анти-триггер - в `description` («Не использовать для ...»), а не отдельным полем.
 
-## Реестр (59 скиллов)
+## Реестр (60 скиллов)
 
 | Скилл | Описание | Evals |
 |---|---|---|
@@ -65,6 +65,7 @@ provenance: перенесён из <источник>
 | `local-models-adapter` | Выбор провайдера/движка, адаптеры LoRA/QLoRA: метрика, данные, приёмка | `skills\local-models-adapter\evals.md` |
 | `merge-queue-captain` | Очередь слияния, слои CI, разбор красного | `skills\merge-queue-captain\evals.md` |
 | `motion-craft-lite` | Лёгкий моушн-чеклист: стоп-кадр, числа, звук, SBS | `skills\motion-craft-lite\evals.md` |
+| `ui-motion` | Микроинтеракции UI: аудит, токены движения, прерываемость, reduced-motion | `skills\ui-motion\evals.md` |
 | `prompt-hygiene` | Гигиена промптов: без персон и КАПСА, узкие инструменты | `skills\prompt-hygiene\evals.md` |
 | `proof-of-work` | Формат ответа с доказательством вместо «готово» | `skills\proof-of-work\evals.md` |
 | `repo-navigator` | Навигация по незнакомому репозиторию без выдумывания | `skills\repo-navigator\evals.md` |

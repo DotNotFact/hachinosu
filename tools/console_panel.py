@@ -17,14 +17,47 @@ def state_label(d):
     return LABELS.get(d.get("state", "idle"), "?")
 
 
+def _counter(value):
+    return type(value) is int and value >= 0
+
+
+def _usd_text(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return "?"
+    return f"{value:.10g}"
+
+
+def _cache_text(d):
+    cache = d.get("cache")
+    if isinstance(cache, (tuple, list)) and len(cache) == 2 and all(_counter(v) for v in cache):
+        return f"{cache[0]}/{cache[1]}"
+    if isinstance(cache, dict) and _counter(cache.get("read")) and _counter(cache.get("write")):
+        return f"{cache['read']}/{cache['write']}"
+    if isinstance(cache, str) and cache.strip():
+        return cache.strip()
+    if isinstance(cache, (int, float)) and not isinstance(cache, bool) and cache >= 0:
+        return f"{cache:.10g}"
+    if "cache_hit_ratio" in d:
+        ratio = d["cache_hit_ratio"]
+        if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1:
+            return f"{ratio:.10g}"
+    read, write = d.get("cache_read_tokens"), d.get("cache_write_tokens")
+    if _counter(read) and _counter(write):
+        return f"{read}/{write}"
+    return "?"
+
+
 def render(d, history, width, note=""):
     w = max(20, min(width - 1, 78))
     state = state_label(d)
     bar = "-" * w
     usage = "?" if d.get("reserved") and d.get("state") in ("stopped", "blocked") else str(d.get("tokens_in", 0) + d.get("tokens_out", 0))
+    cache = _cache_text(d)
+    usd = _usd_text(d.get("usd"))
     lines = ["HACHINOSU  /  RSI  /  ORCA", "Qwen4   ·   Basalt   ·   max", bar,
              f"#{d.get('round', 0)}  {state}   {d.get('task', '')}",
              f"Ответы {d.get('callbacks', 0)}/{d.get('expected', 3)}   Токены {usage}",
+             f"cache {cache}   usd {usd}",
              "10 ролей → 2 сводки · по 2 запроса" if d.get("task") == "swarm" else "2 исполнителя → ревью → проверка",
              bar, "Последние раунды"]
     for row in history[:4]:

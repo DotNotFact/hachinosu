@@ -6,7 +6,7 @@ param(
     [Parameter(Position = 2,ValueFromRemainingArguments)][string[]]$Extra
 )
 $ErrorActionPreference = 'Stop'
-if ($Extra -and $Command -notin 'pipeline','domain','new','init') { throw 'Unexpected arguments' }
+if ($Extra -and $Command -notin 'pipeline','domain','new','init','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task') { throw 'Unexpected arguments' }
 $root = Split-Path $PSScriptRoot -Parent
 $env:PYTHONUTF8 = '1'
 
@@ -39,7 +39,7 @@ function Update-Links {
 }
 
 switch ($Command.ToLower()) {
-    { $_ -in 'new','plan','freshness' } {
+    { $_ -in 'new','pack','plan','freshness' } {
         $options = @($Command.ToLower())
         if ($Target) { $options += $Target }
         & (Get-Python) -B -X utf8 "$root/tools/workspace.py" @options @Extra
@@ -56,9 +56,20 @@ switch ($Command.ToLower()) {
         exit $LASTEXITCODE
     }
     'verify' {
+        & (Get-Python) -B -X utf8 "$root/tools/skills-check.py" --strict
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & (Get-Python) -B -X utf8 "$root/tools/approval-scan.py" --untrusted "$root/skills"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Update-Links
         Update-Index
         & pwsh -NoProfile -File "$root\hooks\verify.ps1"
+        exit $LASTEXITCODE
+    }
+    'check' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        if ($Extra) { $options += $Extra }
+        & (Get-Python) -B -X utf8 "$root/tools/tier_runner.py" @options
         exit $LASTEXITCODE
     }
     'index' { Update-Index; 'index.html обновлён' }
@@ -82,6 +93,12 @@ switch ($Command.ToLower()) {
         $options = @()
         if ($Target) { $options += $Target }
         & (Get-Python) -B "$root/tools/pipeline.py" @options @Extra
+        exit $LASTEXITCODE
+    }
+    'perpetual' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        & (Get-Python) -B -X utf8 "$root/tools/perpetual.py" @options @Extra
         exit $LASTEXITCODE
     }
     { $_ -in 'round','dashboard','compare' } {
@@ -117,7 +134,9 @@ switch ($Command.ToLower()) {
     }
     'skills' {
         if ($Target -eq 'check') {
-            & (Get-Python) "$root\tools\skills-check.py"
+            & (Get-Python) -B -X utf8 "$root\tools\skills-check.py" --strict
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Get-Python) -B -X utf8 "$root\tools\approval-scan.py" --untrusted "$root\skills"
             exit $LASTEXITCODE
         }
         if ($Target) {
@@ -126,15 +145,34 @@ switch ($Command.ToLower()) {
         }
         Get-ChildItem "$root\skills" -Directory | Sort-Object Name | ForEach-Object { $_.Name }
     }
+    'skill' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        if ($Extra) { $options += $Extra }
+        & (Get-Python) -B -X utf8 "$root/tools/skill_lock.py" @options
+        exit $LASTEXITCODE
+    }
+    'task' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        if ($Extra) { $options += $Extra }
+        & (Get-Python) -B -X utf8 "$root/tools/task_gate.py" @options
+        exit $LASTEXITCODE
+    }
     'init' {
         if (-not $Target) { throw 'использование: hachi init <папка-проекта>' }
         $dst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
-        & (Get-Python) -B "$root/tools/workspace.py" init $dst @Extra | Out-Null
+        $result = & (Get-Python) -B -X utf8 "$root/tools/workspace.py" init $dst @Extra
+        if ($LASTEXITCODE -eq 2) { $result; exit 2 }
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать проект. Проверьте путь и содержимое папки.' }
         "Проект создан: $dst"
         'Дальше: открой агента в папке проекта и прочитай AGENTS.md'
     }
     'models' {
+        if ($Target -eq 'update') {
+            & (Get-Python) -B -X utf8 "$root/tools/model_registry.py" update --root $root
+            exit $LASTEXITCODE
+        }
         '--- opencode: free / local / subq / muse'
         & opencode models 2>$null | Select-String -Pattern 'free|subq|basalt|muse|qwen4' | ForEach-Object { '  ' + $_.Line }
         '--- Basalt local (:8090)'
@@ -142,6 +180,12 @@ switch ($Command.ToLower()) {
         catch { '  нет ответа (сервер не запущен)' }
         '--- Orca agents'
         & orca agent installed 2>$null | ForEach-Object { '  ' + $_ }
+        '--- registry (models.dev / OpenRouter free / Basalt)'
+        if (Test-Path "$root\state\models\registry.json") {
+            $reg = Get-Content "$root\state\models\registry.json" -Raw -Encoding utf8 | ConvertFrom-Json
+            "  fetched: $($reg.fetched_at); models.dev: $($reg.models_dev.models); OpenRouter free: $($reg.openrouter_free.Count); Basalt: $(($reg.basalt | ForEach-Object { $_.id }) -join ', ')"
+            '  обновить: hachi models update'
+        } else { '  нет снимка; запусти: hachi models update' }
         'Выбор - по уровню (rules\models\README.md), не по названию.'
     }
     'doctor' {
@@ -159,6 +203,8 @@ switch ($Command.ToLower()) {
         Check "место на $($drive.Root)" ($drive.Free -gt 1GB) 'нужен 1 GB на диске проекта'
         try { $n = @((Invoke-RestMethod 'http://127.0.0.1:8090/v1/models' -TimeoutSec 2).data).Count; "OK    Basalt (:8090, моделей $n)" }
         catch { 'WARN  Basalt (:8090) не отвечает - локальная модель недоступна, не критично' }
+        if (Get-Command docker -ErrorAction SilentlyContinue) { "OK    docker ($((docker --version 2>$null | Select-Object -First 1)))" }
+        else { 'WARN  docker не найден - sandbox-бэкенд недоступен, fail-closed' }
         if ($ok) { 'doctor: OK' } else { 'doctor: есть проблемы'; exit 1 }
     }
     'loop' {
@@ -175,6 +221,10 @@ switch ($Command.ToLower()) {
         }
     }
     'agents' {
+        if ($Target -eq 'console') {
+            & (Get-Python) -B -X utf8 "$root\tools\perpetual.py" console @Extra
+            exit $LASTEXITCODE
+        }
         '--- Orca agents:'
         & orca agent list 2>$null | Select-Object -First 20 | ForEach-Object { '  ' + $_ }
         '--- последние раунды (state\traces):'
@@ -203,6 +253,31 @@ switch ($Command.ToLower()) {
         & (Get-Python) "$root\tools\eval-run.py" $Target
         exit $LASTEXITCODE
     }
+    'context' {
+        if (!$Target) { throw 'использование: hachi context <export.json> [--json] [--write-transcript <file>]' }
+        $options = @($Target)
+        if ($Extra) { $options += $Extra }
+        & (Get-Python) -B -X utf8 "$root/tools/context_inspect.py" @options
+        exit $LASTEXITCODE
+    }
+    'harness-audit' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        & (Get-Python) -B -X utf8 "$root/tools/harness-audit.py" @options @Extra
+        exit $LASTEXITCODE
+    }
+    'arch-lint' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        & (Get-Python) -B -X utf8 "$root/tools/arch_lint.py" @options @Extra
+        exit $LASTEXITCODE
+    }
+    'harness-profile' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        & (Get-Python) -B -X utf8 "$root/tools/harness_profile.py" @options @Extra
+        exit $LASTEXITCODE
+    }
     'harness' {
         $chain = @()
         $id = $PID
@@ -224,28 +299,38 @@ switch ($Command.ToLower()) {
     'help' {
         @'
 hachi - единый вход Hachinosu
-  hachi new my-store [core|full|minimal]  новый проект с 5 навыками, всеми или без них
+  hachi pack [risks.json]  начать интервью или проверить состав без записи
+  hachi new my-store auto risks.json  создать проект по согласованным рискам
+  hachi new my-store [core|full|minimal]  совместимые профили, по умолчанию core
   hachi plan "задача"  предложить карточки и проверки, без изменений
   hachi freshness  показать карточки с истёкшим сроком ревью
   hachi domain [name] [json] загрузить контракт или проверить наблюдения
   hachi feedback     обезличенные счётчики JSON в stdout
   hachi verify        гейт: junction'ы, индекс, hooks\verify.ps1
+  hachi check --tier 0|1|2 [--base SHA] [--json]  уровень проверок из tiers.toml
   hachi index         пересобрать index.html
   hachi test          тесты (unittest)
   hachi mutate [strict] мутационный прогон по критичным скриптам
   hachi evals         пересобрать EVAL_CATALOG.md из eval-наборов скиллов
   hachi stats         инвентарь: размеры каталогов, счётчики, git tracked/untracked
   hachi skills [check] список скиллов или проверка манифестов
-  hachi init <dir>    новый проект из шаблона templates\starter
+  hachi skill lock|verify|approve|revoke|status [--json]  lock-файл скиллов и карантин
+  hachi task validate|evidence|run <file|->  схемы task/evidence и pinned test gate
+  hachi init <dir> [auto risks.json|core|full|minimal]  создать в новой или пустой папке
   hachi harness       определить текущий харнесс и подсказать его механизмы
-  hachi models        доступные модели (opencode, Basalt, Orca)
+  hachi harness-audit [paths] [--json] [--strict]  статический аудит инструкций харнесса
+  hachi arch-lint [--json]  AST-проверка импортов и запретов Python-кода
+  hachi harness-profile show <minimal|guided> [--json]  показать профиль harness (или list)
+  hachi models [update] доступные модели (opencode, Basalt, Orca) и обновление registry
   hachi doctor        здоровье окружения и восстановление после сбоя
   hachi goal          текущая цель прогона (state\goal.md)
   hachi pipeline      управление раундами в Orca (develop | run 3 | stop | status | route "запрос")
+  hachi perpetual     бесконечная задача качества: run [--rounds N] | daemon | stop | status | dashboard
   hachi resume        восстановить контекст после сна/сбоя: цель, следы, git status
   hachi loop [on|off] включить/выключить постоянный цикл (automation) и его статус
-  hachi agents        агенты Orca и последние раунды из следов
+  hachi agents [console]  агенты Orca/OpenCode; console — read-only TUI [--once]
   hachi eval <скилл>  план прогона eval-кейсов скилла (dry-run)
+  hachi context <export> [--json] [--write-transcript out]  инспекция OpenCode export: сообщения, токены, cut/tail, секции, tool-выводы
   hachi version       версия
   hachi report        оценки сохранённых прогонов
   hachi round <file>  дождаться воркеров Orca и проверить результат

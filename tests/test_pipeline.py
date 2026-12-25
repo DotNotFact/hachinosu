@@ -51,12 +51,76 @@ class PipelineTests(unittest.TestCase):
         self.file.parent.mkdir()
         self.file.write_text("answer = 0\n", encoding="utf-8")
 
+    def install_skill(self, name):
+        source = ROOT / "skills" / name / "SKILL.md"
+        target = p.ROOT / "skills" / name / "SKILL.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = source.read_text(encoding="utf-8")
+        target.write_text(text, encoding="utf-8")
+        return text
+
     def test_malformed_and_generic_terms(self):
         for separator in ("—", "−", "‑", "–"):
             self.assertEqual(routing.norm("PROOF" + separator + "OF" + separator + "WORK"), "proof-of-work")
         for phrases in [["работу"], ["new command"], ["foo"], [1], []]:
             with self.assertRaises(ValueError):
                 routing.validate(phrases, ["работу"])
+
+    def test_consult_injects_only_relevant_skill(self):
+        skill = p.ROOT / "skills" / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        marker = "Review procedure marker\n" + "Review context. " * 150
+        self.assertGreater(len(marker.encode()), 2048)
+        skill.write_text(marker, encoding="utf-8")
+        prompts = []
+
+        def answer(conn, prompt, max_tokens=None):
+            prompts.append(prompt)
+            return "ok", (3, 2)
+
+        supervisor = p.Supervisor(1, "review", "tmp")
+        with patch.object(p, "request", answer):
+            supervisor.consult("Сделай ревью исправления очереди", "key")
+        self.assertEqual(len(prompts), 12)
+        self.assertEqual(supervisor.files_loaded, {"skills/review/SKILL.md"})
+        self.assertTrue(all("Review procedure marker" in prompt for prompt in prompts[:10]))
+        self.assertFalse(any("Relevant Hachinosu skill" in prompt for prompt in prompts[10:]))
+        self.assertEqual(p.skill_context.load_skill(p.ROOT, "Создай проект my-store"), ("", []))
+
+    def test_consult_with_real_skills_passes_all_routes(self):
+        routes = json.loads((ROOT / "tools/routing.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(routes), {"review", "handoff", "claims-check", "proof-of-work", "grill-me"})
+        for name, cases in routes.items():
+            with self.subTest(route=name):
+                text = self.install_skill(name)
+                prompts = []
+
+                def answer(conn, prompt, max_tokens=None):
+                    prompts.append(prompt)
+                    return "ok", (3, 2)
+
+                supervisor = p.Supervisor(1, name, "tmp-" + name)
+                with patch.object(p, "request", answer):
+                    supervisor.consult(cases[0][0], "key-" + name)
+                self.assertEqual(len(prompts), 12)
+                self.assertEqual(supervisor.files_loaded, {f"skills/{name}/SKILL.md"})
+                self.assertTrue(all(text in prompt for prompt in prompts[:10]))
+                self.assertFalse(any("Relevant Hachinosu skill" in prompt for prompt in prompts[10:]))
+                self.assertEqual(supervisor.data["state"], "draft")
+
+    def test_development_draft_injects_relevant_skill(self):
+        text = self.install_skill("review")
+        p.enqueue("tools/example.py", "1", "1", "Сделай ревью исправления очереди")
+        prompts = []
+
+        def answer(conn, prompt, max_tokens=None):
+            prompts.append(prompt)
+            return ("answer = 1", (5, 5)) if "replacement Python code" in prompt else ("YES", (5, 5))
+
+        with patch.object(p, "request", answer):
+            self.assertEqual(p.run(1, quiet=True), 0)
+        self.assertTrue(any(text in prompt for prompt in prompts))
+        self.assertEqual(p.get(p.STATUS)["state"], "draft")
 
     def test_swarm_read_only_and_group_reviews(self):
         requests = []
@@ -193,5 +257,16 @@ class PipelineTests(unittest.TestCase):
         for width in [38, 76, 128]:
             panel = console_panel.render(dict(state="stopped", reserved=10), [], width)
             self.assertIn("Токены ?", panel)
+            self.assertIn("cache ?", panel)
+            self.assertIn("usd ?", panel)
             self.assertIn("[S]", panel)
             self.assertLess(max(map(len, panel.splitlines())), width)
+        known = console_panel.render(dict(state="idle", tokens_in=10, tokens_out=5,
+                                           cache_read_tokens=100, cache_write_tokens=20,
+                                           usd=0.0), [], 76)
+        self.assertIn("Токены 15", known)
+        self.assertIn("cache 100/20", known)
+        self.assertIn("usd 0", known)
+        partial = console_panel.render(dict(state="idle", tokens_in=1, tokens_out=1), [], 76)
+        self.assertIn("cache ?", partial)
+        self.assertIn("usd ?", partial)
