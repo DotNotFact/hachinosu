@@ -7,14 +7,29 @@
 evals\\coding-agent\\results и строку в STATS.md. `--judge` добавляет
 оценку по рубрике вторым прогоном (модель-судья, не источник истины).
 
+В trace и JSON записи добавляется `wilson_interval` (Wilson score interval
+по фактическим passes/attempts; null при нулевых/неизвестных попытках).
+Итоговая строка `eval_stats: {...}` содержит attempts/passes и Wilson.
+
+Holdout:
+  --holdout-file PATH      id holdout-кейсов (JSONL с полем id или текст);
+                            обычный прогон их исключает и не показывает модели;
+  --exclude-ids-file PATH  дополнительные id для исключения;
+  --holdout-only           запускать только holdout-кейсы (без --holdout-file
+                            берётся evals\\golden\\holdout.jsonl).
+Без этих флагов поведение прежнее.
+
 Использование:
     python tools\\eval-run.py handoff
     python tools\\eval-run.py handoff --run --model opencode/subq-savant-1.4-free
     python tools\\eval-run.py handoff --run --model provider/model --judge opencode/qwen3.5-plus --max-cases 1
+    python tools\\eval-run.py handoff --holdout-file evals\\golden\\holdout.jsonl
+    python tools\\eval-run.py handoff --holdout-only --holdout-file evals\\golden\\holdout.jsonl
 """
 
 import argparse
 import hashlib
+import math
 import uuid
 import json
 import os
@@ -390,7 +405,7 @@ def format_resources(tokens=None, cache=None, usd=None, elapsed_ms=None):
 
 
 def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome, files_loaded=None,
-                  cache=None, cache_hit_ratio=None, usd=None, skill_hashes=None):
+                  cache=None, cache_hit_ratio=None, usd=None, skill_hashes=None, wilson=None):
     # files_loaded — факт: что лежало в песочнице. skills_loaded НЕ пишем:
     # наличие SKILL.md не доказывает, что модель его прочитала.
     rec = {
@@ -415,6 +430,8 @@ def trace_record(skill, case, model, tokens_in, tokens_out, gate, outcome, files
         rec["usd"] = usd
     if skill_hashes is not None:
         rec["skill_hashes"] = skill_hashes
+    if wilson is not None:
+        rec["wilson_interval"] = wilson
     return rec
 
 
@@ -637,6 +654,88 @@ def accepted_case_count(cases, passes, min_passes, repeat):
     return sum(1 for case in cases if passes.get(case["n"], 0) >= needed)
 
 
+def wilson_interval(successes, trials, z=1.96):
+    """Wilson score interval for a binomial proportion (stdlib only).
+
+    Returns (low, high) rounded to 6 decimals and clipped to [0, 1].
+    Returns None when trials <= 0, counts are invalid, or z <= 0.
+    """
+    if isinstance(successes, bool) or isinstance(trials, bool):
+        return None
+    if not isinstance(successes, int) or not isinstance(trials, int):
+        return None
+    if trials <= 0 or successes < 0 or successes > trials:
+        return None
+    if isinstance(z, bool) or not isinstance(z, (int, float)) or z <= 0:
+        return None
+    p = successes / trials
+    z_value = float(z)
+    z2 = z_value * z_value
+    denominator = 1.0 + z2 / trials
+    center = (p + z2 / (2.0 * trials)) / denominator
+    margin = z_value * math.sqrt((p * (1.0 - p) + z2 / (4.0 * trials)) / trials) / denominator
+    low = max(0.0, min(1.0, center - margin))
+    high = max(0.0, min(1.0, center + margin))
+    return (round(low, 6), round(high, 6))
+
+
+def wilson_result(successes, trials, z=1.96):
+    """JSON-friendly Wilson interval with the counts it was computed from."""
+    interval = wilson_interval(successes, trials, z)
+    if interval is None:
+        return None
+    return {
+        "low": interval[0],
+        "high": interval[1],
+        "successes": successes,
+        "trials": trials,
+        "z": z,
+    }
+
+
+def read_case_ids(path):
+    """Read case ids from JSONL rows with string 'id' or plain text lists.
+
+    Plain text lines may contain ids separated by commas or whitespace.
+    """
+    ids = set()
+    for lineno, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+                raise ValueError(f"{path}:{lineno}: missing string id")
+            ids.add(row["id"])
+            continue
+        for token in re.split(r"[,\s]+", line):
+            if token:
+                ids.add(token)
+    return ids
+
+
+def select_cases(cases, skill, holdout_ids=None, exclude_ids=None, holdout_only=False):
+    """Filter cases by skill#N ids without exposing holdout cases to tuning runs."""
+    if holdout_only and holdout_ids is None:
+        raise ValueError("--holdout-only requires holdout ids (--holdout-file)")
+    holdout = set(holdout_ids) if holdout_ids is not None else None
+    excluded = set(exclude_ids) if exclude_ids is not None else set()
+    selected = []
+    for case in cases:
+        case_id = f"{skill}#{case['n']}"
+        if holdout_only:
+            keep = case_id in holdout and case_id not in excluded
+        else:
+            keep = case_id not in excluded and (holdout is None or case_id not in holdout)
+        if keep:
+            selected.append(case)
+    return selected
+
+
 def stats_row(skill, case, model, run_id, passed, tokens_in, tokens_out, seconds, rel_file, judge):
     note = "exec ok" if passed else "exec failed"
     note += f", rubric {judge.get('verdict')}" if judge else ", ungraded"
@@ -673,6 +772,12 @@ def main(argv):
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--event-log", default=None,
                     help="путь к JSONL журналу событий; по умолчанию не пишется")
+    ap.add_argument("--holdout-file", default=None,
+                    help="JSONL/txt с id holdout-кейсов (skill#N); обычный прогон их исключает")
+    ap.add_argument("--exclude-ids-file", default=None,
+                    help="JSONL/txt с id, которые исключить из этого прогона")
+    ap.add_argument("--holdout-only", action="store_true",
+                    help="запускать только holdout-кейсы (по умолчанию evals/golden/holdout.jsonl)")
     args = ap.parse_args(argv[1:])
 
     if args.run and not args.model:
@@ -689,16 +794,61 @@ def main(argv):
     if not evals.exists() or not plain_file(evals):
         print("evals.md missing or linked")
         return 2
-    cases = parse_cases(evals.read_text(encoding="utf-8", errors="replace"))[: args.max_cases]
+
+    holdout_path = args.holdout_file
+    if holdout_path is None and args.holdout_only:
+        holdout_path = ROOT / "evals" / "golden" / "holdout.jsonl"
+    holdout_ids = None
+    exclude_ids = set()
+    try:
+        if holdout_path is not None:
+            holdout_file = Path(holdout_path)
+            if not holdout_file.is_absolute():
+                holdout_file = ROOT / holdout_file
+            if not plain_file(holdout_file):
+                print(f"holdout file missing or linked: {holdout_file}")
+                return 2
+            holdout_ids = read_case_ids(holdout_file)
+        if args.exclude_ids_file is not None:
+            exclude_file = Path(args.exclude_ids_file)
+            if not exclude_file.is_absolute():
+                exclude_file = ROOT / exclude_file
+            if not plain_file(exclude_file):
+                print(f"exclude ids file missing or linked: {exclude_file}")
+                return 2
+            exclude_ids = read_case_ids(exclude_file)
+    except (OSError, ValueError) as exc:
+        print(f"cannot read id file: {exc}")
+        return 2
+
+    all_cases = parse_cases(evals.read_text(encoding="utf-8", errors="replace"))
+    cases = select_cases(
+        all_cases, args.skill, holdout_ids=holdout_ids,
+        exclude_ids=exclude_ids, holdout_only=args.holdout_only,
+    )[: args.max_cases]
     if not cases:
-        print("в evals.md не найдено кейсов формата '### Кейс N: ...'")
+        if holdout_ids is not None or exclude_ids or args.holdout_only:
+            print("нет кейсов после фильтрации holdout/exclude")
+        else:
+            print("в evals.md не найдено кейсов формата '### Кейс N: ...'")
         return 2
     if any(not c["prompt"] for c in cases):
         print("empty prompt")
         return 2
     print(f"attempts per case: {args.repeat}")
+    if holdout_path is not None:
+        label = "holdout-only" if args.holdout_only else "holdout excluded"
+        print(f"holdout: {label} · ids {len(holdout_ids)} · {Path(holdout_path)}")
     print(render_plan(args.skill, cases, args.model or "not selected", args.judge, args.run, args.timeout))
     if not args.run:
+        print("wilson: null (попыток 0)")
+        print("eval_stats: " + json.dumps({
+            "cases": len(cases),
+            "accepted": None,
+            "attempts": 0,
+            "passes": 0,
+            "wilson_interval": None,
+        }, ensure_ascii=False))
         return 0
 
     batch = uuid.uuid4().hex[:12]
@@ -777,8 +927,10 @@ def main(argv):
             judge_usd = measured_usd(judge_raw, args.judge)
             usd = usd + judge_usd if usd is not None and judge_usd is not None else None
         elapsed_ms = round(1000 * (elapsed + judge_elapsed))
+        wilson = wilson_result(case_passes[case["n"]], args.repeat)
         trace = trace_record(args.skill, case, args.model, tokens_in, tokens_out, gate, outcome,
-                              files_loaded=loaded, cache=cache_total, skill_hashes=hashes)
+                              files_loaded=loaded, cache=cache_total, skill_hashes=hashes,
+                              wilson=wilson)
         trace["cache_hit_ratio"] = cache_ratio
         trace["usd"] = usd
         trace["elapsed_ms"] = elapsed_ms
@@ -810,6 +962,7 @@ def main(argv):
             "attempts": args.repeat,
             "passes": case_passes[case["n"]],
             "min_passes": args.min_passes,
+            "wilson_interval": wilson,
             "exit": code,
             "timed_out": timed_out,
             "seconds": elapsed,
@@ -848,9 +1001,23 @@ def main(argv):
         print(f"  кейс {case['n']}: {gate}/{outcome} · exit {code}{' (timeout)' if timed_out else ''} · {resources}")
     accepted = accepted_case_count(cases, case_passes, args.min_passes, args.repeat)
     needed = args.min_passes if args.min_passes else args.repeat
+    passes_total = sum(case_passes.values())
+    wilson_total = wilson_result(passes_total, ran)
     print(f"прогон: {ran} попыток, прогон ok {ok}, рубрика pass {rubric_pass}, {seconds:.0f}s")
     print(f"приёмка: {accepted}/{len(cases)} кейсов (нужно >= {needed} из {args.repeat} попыток)")
     print("приёмка правки - «не хуже и строго лучше» на одном наборе (skills\\eval-runner)")
+    if wilson_total is None:
+        print("wilson: null (попыток 0)")
+    else:
+        print(f"wilson: {passes_total}/{ran} · {wilson_total['low']:.4f}..{wilson_total['high']:.4f} "
+              f"(z={wilson_total['z']})")
+    print("eval_stats: " + json.dumps({
+        "cases": len(cases),
+        "accepted": accepted,
+        "attempts": ran,
+        "passes": passes_total,
+        "wilson_interval": wilson_total,
+    }, ensure_ascii=False))
     return 0 if accepted == len(cases) else 1
 
 

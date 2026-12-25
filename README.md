@@ -57,6 +57,7 @@ hachi help                 # полный список команд
 hachi verify               # гейт: ссылки, индекс, junction'ы, тесты, каталог evals, следы
 hachi verify --json        # то же, только JSON-отчёт в stdout
 hachi verify --affected    # только затронутые тесты (tools\affected.py) + дешёвые проверки
+hachi frontier-brief       # компактный бриф для ревью фронтир-моделью (state\audits\frontier-review-brief.md)
 hachi check --tier 0 --base HEAD --json  # tier runner из tiers.toml (affected-тесты)
 hachi test                 # unittest без зависимостей
 hachi context session.json  # /context-инспекция OpenCode export (--json, --write-transcript out)

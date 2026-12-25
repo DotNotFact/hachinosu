@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-if ($Extra -and $Command -notin 'pipeline','domain','new','init','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task','verify') { throw 'Unexpected arguments' }
+if ($Extra -and $Command -notin 'pipeline','domain','new','init','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task','verify','frontier-brief') { throw 'Unexpected arguments' }
 $root = Split-Path $PSScriptRoot -Parent
 $env:PYTHONUTF8 = '1'
 
@@ -150,6 +150,13 @@ switch ($Command.ToLower()) {
         if ($Target) { $options += $Target }
         if ($Extra) { $options += $Extra }
         & (Get-Python) -B -X utf8 "$root/tools/tier_runner.py" @options
+        exit $LASTEXITCODE
+    }
+    'frontier-brief' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        if ($Extra) { $options += $Extra }
+        & (Get-Python) -B -X utf8 "$root/tools/frontier_brief.py" @options
         exit $LASTEXITCODE
     }
     'index' { Update-Index; 'index.html обновлён' }
@@ -395,6 +402,7 @@ hachi - единый вход Hachinosu
   hachi feedback     обезличенные счётчики JSON в stdout
   hachi verify [--json] [--affected]  гейт: junction'ы, индекс, hooks\verify.ps1, тесты
   hachi check --tier 0|1|2 [--base SHA] [--json]  уровень проверок из tiers.toml
+  hachi frontier-brief [--base SHA] [--json]  бриф для ревью фронтир-моделью (state\audits\frontier-review-brief.md)
   hachi index         пересобрать index.html
   hachi test          тесты (unittest)
   hachi mutate [strict] мутационный прогон по критичным скриптам

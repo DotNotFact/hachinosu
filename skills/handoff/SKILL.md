@@ -68,6 +68,9 @@ Verification guard: перед записью `done` проверь, что evid
 - С компакцией: `python tools/compaction.py checkpoint <session.json> <out> --root . --budgets handoff.json` (мягкий порог = `int(working_budget * compact_at)`, жёсткий = `hard_cap - output_reserve`).
 - Exact identifiers, Unverified и следующий шаг переноси без потерь.
 
+## Loop Engineering (#116)
+- Долгий цикл держит неизменяемую спеку (`done.html`/`G0/current.md`) и лимит итераций (10); handoff между петлями — через файлы. Контракт: `wiki\long-running.md`.
+
 ## Правила
 - Не пересказывать разговор; только состояние.
 - Каждое «сделано» - с доказательством (команда, тест, `файл:строка`).

@@ -47,13 +47,11 @@
     "empty-catch:skills/skill-creator/scripts/aggregate_benchmark.py:146",
     "empty-catch:skills/xlsx/scripts/office/validators/base.py:158",
     "empty-catch:skills/xlsx/scripts/office/validators/docx.py:512",
-    "empty-catch:tools/checkpoint.py:64",
+    "empty-catch:tools/checkpoint.py:93",
     "empty-catch:tools/console_panel.py:193",
-    "empty-catch:tools/eval-run.py:535",
     "empty-catch:tools/opencode-checkpoint/index.js:56",
     "empty-catch:tools/pipeline.py:217",
     "empty-catch:tools/strata-kick.ps1:104",
-    "empty-catch:tools/strata-kick.ps1:122",
-    "todo-in-new-code:tools/slop_gate.py:24"
+    "empty-catch:tools/strata-kick.ps1:122"
   ]
 }

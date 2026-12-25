@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,10 +29,19 @@ repeat = args[args.index("--repeat") + 1] if "--repeat" in args else "1"
 print(f"attempts per case: {repeat}")
 print(f"skill: {skill}")
 print("кейсов: 2")
+exit_code = 0
 fail_file = root / "fail-skill.txt"
 if fail_file.is_file() and fail_file.read_text(encoding="utf-8").strip() == skill:
     print("planned failure", file=sys.stderr)
-    sys.exit(1)
+    exit_code = 1
+stats_file = root / "eval-stats.json"
+if stats_file.is_file():
+    stats = json.loads(stats_file.read_text(encoding="utf-8"))
+    payload = stats.get(skill, stats) if isinstance(stats, dict) else None
+    if isinstance(payload, dict):
+        print("eval_stats: " + json.dumps(payload, ensure_ascii=False))
+if exit_code:
+    sys.exit(exit_code)
 if skill == "slow":
     time.sleep(10)
 sys.exit(0)
@@ -309,6 +319,188 @@ class EvalContoursTests(unittest.TestCase):
             self.assertNotIn("--run", row["command"])
         self.assertTrue(output.is_file())
         self.assertEqual(json.loads(output.read_text(encoding="utf-8")), report)
+
+    def test_holdout_flags_are_forwarded(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root),
+            "--holdout-file", "evals/golden/holdout.jsonl", "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["params"]["holdout_file"], "evals/golden/holdout.jsonl")
+        self.assertFalse(report["params"]["holdout_only"])
+        for call in invocations(root):
+            self.assertEqual(call[-2:], ["--holdout-file", "evals/golden/holdout.jsonl"])
+            self.assertNotIn("--holdout-only", call)
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root), "--holdout-only", "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["params"]["holdout_only"])
+        for call in invocations(root)[-2:]:
+            self.assertEqual(call[-1], "--holdout-only")
+
+    def test_real_eval_run_holdout_exclusion_and_only(self):
+        work = Path(self.tmp.name)
+        holdout = work / "holdout.jsonl"
+        holdout.write_text(json.dumps({"id": "handoff#1"}) + "\n", encoding="utf-8")
+
+        def cases_from(report):
+            return [int(re.search(r"кейсов:\s*(\d+)", row["stdout"]).group(1))
+                    for row in report["results"]]
+
+        code, out, err = run_cli(
+            "fast", "--root", str(ROOT), "--changed-skills", "handoff",
+            "--output", str(work / "all.json"), "--json")
+        self.assertEqual(code, 0, err)
+        total = cases_from(json.loads(out))[0]
+        self.assertGreater(total, 1)
+        code, out, err = run_cli(
+            "fast", "--root", str(ROOT), "--changed-skills", "handoff",
+            "--holdout-file", str(holdout),
+            "--output", str(work / "excluded.json"), "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(cases_from(report), [total - 1])
+        self.assertIn("holdout excluded", report["results"][0]["stdout"])
+        self.assertNotIn("[1]", report["results"][0]["stdout"])
+        code, out, err = run_cli(
+            "fast", "--root", str(ROOT), "--changed-skills", "handoff",
+            "--holdout-file", str(holdout), "--holdout-only",
+            "--output", str(work / "only.json"), "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(cases_from(report), [1])
+        self.assertIn("holdout-only", report["results"][0]["stdout"])
+        self.assertIn("[1]", report["results"][0]["stdout"])
+
+    def test_wilson_summary_from_eval_stats(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        (root / "eval-stats.json").write_text(json.dumps({
+            "alpha": {"cases": 2, "accepted": 2, "attempts": 10, "passes": 8},
+            "beta": {"cases": 2, "accepted": 2, "attempts": 10, "passes": 9},
+        }), encoding="utf-8")
+        code, out, err = run_cli("--mode", "full", "--root", str(root), "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        expected = eval_contours.eval_run_module().wilson_result(17, 20)
+        self.assertEqual(report["wilson_interval"], expected)
+        self.assertEqual(report["summary"]["wilson_interval"], expected)
+        self.assertEqual(report["stats"]["attempts"], 20)
+        self.assertEqual(report["stats"]["passes"], 17)
+        self.assertEqual(report["stats"]["skills_reported"], 2)
+        by_skill = {row["skill"]: row for row in report["results"]}
+        self.assertEqual(by_skill["alpha"]["stats"]["passes"], 8)
+        self.assertEqual(by_skill["beta"]["stats"]["attempts"], 10)
+        self.assertEqual(by_skill["alpha"]["wilson_interval"],
+                         eval_contours.eval_run_module().wilson_result(8, 10))
+
+    def test_wilson_is_null_without_eval_stats(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        code, out, err = run_cli("--mode", "full", "--root", str(root), "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertIsNone(report["wilson_interval"])
+        self.assertIsNone(report["summary"]["wilson_interval"])
+        self.assertEqual(report["stats"]["attempts"], 0)
+        self.assertEqual(report["stats"]["skills_reported"], 0)
+        for row in report["results"]:
+            self.assertIsNone(row["stats"])
+            self.assertIsNone(row["wilson_interval"])
+
+    def test_regression_gate_detects_degradation(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        code, out, err = run_cli("--mode", "full", "--root", str(root), "--json")
+        self.assertEqual(code, 0, err)
+        baseline_file = root / "state" / "audits" / "eval-contours-full.json"
+        self.assertTrue(baseline_file.is_file())
+        (root / "fail-skill.txt").write_text("beta", encoding="utf-8")
+        code, out, err = run_cli("--mode", "full", "--root", str(root),
+                                  "--regression", "--json")
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["exit_code"], 1)
+        self.assertTrue(report["regression"]["enabled"])
+        self.assertEqual(report["regression"]["status"], "regressed")
+        self.assertEqual(report["regression"]["baseline_pass_ratio"], 1.0)
+        self.assertEqual(report["regression"]["current_pass_ratio"], 0.5)
+        reasons = "; ".join(report["regression"]["reasons"])
+        self.assertIn("skills_pass_ratio decreased", reasons)
+        self.assertIn("new failed skill(s): beta", reasons)
+
+    def test_regression_gate_baseline_missing_is_not_ok(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        code, out, err = run_cli("--mode", "full", "--root", str(root),
+                                  "--regression", "--json")
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(report["summary"]["skills_failed"], 0)
+        self.assertEqual(report["regression"]["status"], "baseline_missing")
+        self.assertFalse(report["regression"]["baseline_exists"])
+        self.assertTrue(report["regression"]["reasons"])
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root), "--regression",
+            "--baseline", "state/audits/missing.json", "--json")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(json.loads(out)["regression"]["status"], "baseline_missing")
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root),
+            "--baseline", "state/audits/x.json", "--json")
+        self.assertEqual(code, 2)
+        self.assertIn("--regression", err)
+
+    def test_regression_gate_explicit_baseline_and_stats_ratio(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        make_repo(root)
+        baseline = {
+            "schema": 1,
+            "mode": "full",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "summary": {
+                "skills_total": 2,
+                "skills_passed": 2,
+                "skills_failed": 0,
+                "failed_skills": [],
+                "stats": {"attempts": 10, "passes": 9},
+            },
+        }
+        audits = root / "state" / "audits"
+        audits.mkdir(parents=True)
+        baseline_path = audits / "baseline.json"
+        baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+        (root / "eval-stats.json").write_text(json.dumps({
+            "alpha": {"attempts": 5, "passes": 4},
+            "beta": {"attempts": 5, "passes": 4},
+        }), encoding="utf-8")
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root), "--regression",
+            "--baseline", "state/audits/baseline.json", "--json")
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["regression"]["status"], "regressed")
+        self.assertIn("attempts_pass_ratio decreased",
+                      "; ".join(report["regression"]["reasons"]))
+        baseline["summary"]["stats"] = {"attempts": 10, "passes": 8}
+        baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+        code, out, err = run_cli(
+            "--mode", "full", "--root", str(root), "--regression",
+            "--baseline", "state/audits/baseline.json", "--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["regression"]["status"], "ok")
+        self.assertEqual(report["exit_code"], 0)
 
 
 if __name__ == "__main__":

@@ -6,8 +6,9 @@ tokens_out, cache_read_tokens, cache_write_tokens, usd, latency_ms, skill,
 skill_sha256, error.
 
 Неизвестная цена не подменяется нулём: usd остаётся null или отсутствует.
-Секреты (почты, токены, ключи, Authorization, пути <диск>:\\Users\\<user>)
-редактируются до записи: append_event всегда вызывает redact.
+Секреты и PII (почты, телефоны, токены, ключи, Authorization, пароли,
+пути <диск>:\\Users\\<user>) редактируются до записи: append_event всегда
+вызывает redact, правила живут в tools\\pii_sanitizer.py.
 
 Использование:
     python tools\\event_log.py append <path> --event JSON
@@ -34,27 +35,42 @@ OPTIONAL_FIELDS = (
 )
 TOKEN_FIELDS = ("tokens_in", "tokens_out", "cache_read_tokens", "cache_write_tokens")
 TEXT_FIELDS = ("step", "model", "skill", "error")
-REDACTED = "[REDACTED]"
-REDACTED_USER = "<redacted>"
 LOCK_SUFFIX = ".lock"
 
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
-SENSITIVE_KEYS = frozenset({
-    "api_key", "apikey", "token", "secret", "password", "authorization",
-})
-SENSITIVE_PARTS = ("api_key", "apikey", "token", "secret", "password", "authorization")
 
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
-GITHUB_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]+")
-GITHUB_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]+")
-SK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]+")
-WINDOWS_USER_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+users[\\/]+)([^\\/\r\n\"'<>|:]+)")
-INLINE_SECRET_RE = re.compile(
-    r"(?i)\b(api_key|token|secret|password|authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s,;&\"']+"
-)
+def _load_pii_sanitizer():
+    try:
+        import pii_sanitizer
+    except ImportError:
+        pii_sanitizer = None
+    if pii_sanitizer is not None and hasattr(pii_sanitizer, "sanitize_text"):
+        return pii_sanitizer
+    path = Path(__file__).resolve().parent / "pii_sanitizer.py"
+    spec = importlib.util.spec_from_file_location("_hachinosu_pii_sanitizer", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load pii_sanitizer module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_PII = _load_pii_sanitizer()
+REDACTED = _PII.REDACTED
+REDACTED_USER = _PII.REDACTED_USER
+SENSITIVE_KEYS = _PII.SENSITIVE_KEYS
+SENSITIVE_PARTS = _PII.SENSITIVE_PARTS
+EMAIL_RE = _PII.EMAIL_RE
+BEARER_RE = _PII.BEARER_RE
+GITHUB_PAT_RE = _PII.GITHUB_PAT_RE
+GITHUB_TOKEN_RE = _PII.GITHUB_TOKEN_RE
+SK_TOKEN_RE = _PII.SK_TOKEN_RE
+WINDOWS_USER_RE = _PII.WINDOWS_USER_RE
+INLINE_SECRET_RE = _PII.INLINE_SECRET_RE
+PHONE_CANDIDATE_RE = _PII.PHONE_CANDIDATE_RE
+IPV4_RE = _PII.IPV4_RE
 
 
 def _load_checkpoint():
@@ -78,52 +94,20 @@ Lock = _CHECKPOINT.Lock
 
 
 def _sensitive_key(key):
-    if not isinstance(key, str):
-        return False
-    lower = key.strip().lower().replace("-", "_")
-    if lower in SENSITIVE_KEYS:
-        return True
-    return any(
-        lower.startswith(name + "_") or lower.endswith("_" + name)
-        for name in SENSITIVE_PARTS
-    )
+    return _PII.is_sensitive_key(key)
 
 
 def _redact_text(text):
-    text = INLINE_SECRET_RE.sub(
-        lambda match: match.group(1) + match.group(2) + REDACTED, text)
-    text = BEARER_RE.sub("Bearer " + REDACTED, text)
-    text = GITHUB_PAT_RE.sub(REDACTED, text)
-    text = GITHUB_TOKEN_RE.sub(REDACTED, text)
-    text = SK_TOKEN_RE.sub(REDACTED, text)
-    text = EMAIL_RE.sub(REDACTED, text)
-    text = WINDOWS_USER_RE.sub(
-        lambda match: match.group(1) + REDACTED_USER, text)
-    return text
+    return _PII.sanitize_text(text)
 
 
 def redact(value):
-    """Recursively redact secrets from strings, lists, tuples and dicts.
+    """Recursively redact secrets and PII through tools/pii_sanitizer.py.
 
     Non-string scalars are returned unchanged; sensitive dict keys have
     their whole value replaced with [REDACTED].
     """
-    if isinstance(value, str):
-        return _redact_text(value)
-    if isinstance(value, list):
-        return [redact(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact(item) for item in value)
-    if isinstance(value, dict):
-        result = {}
-        for key, item in value.items():
-            clean_key = _redact_text(key) if isinstance(key, str) else key
-            if _sensitive_key(key):
-                result[clean_key] = REDACTED
-            else:
-                result[clean_key] = redact(item)
-        return result
-    return value
+    return _PII.sanitize_data(value)
 
 
 def validate_event(event):

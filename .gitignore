@@ -26,6 +26,7 @@ node_modules/
 *.db
 *.jsonl
 !/evals/golden/cases.jsonl
+!/evals/golden/holdout.jsonl
 .env
 .env.*
 !.env.example

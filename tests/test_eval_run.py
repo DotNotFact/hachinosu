@@ -457,6 +457,140 @@ class EvalRunTest(unittest.TestCase):
                              {"skills/demo/SKILL.md": hashlib.sha256(b"guide").hexdigest()})
             self.assertIsNone(trace["usd"])
 
+    def test_wilson_interval_values_and_edges(self):
+        low, high = eval_run.wilson_interval(8, 10)
+        self.assertAlmostEqual(low, 0.4902, places=4)
+        self.assertAlmostEqual(high, 0.9433, places=4)
+        self.assertEqual(eval_run.wilson_interval(1, 1), (0.206543, 1.0))
+        self.assertEqual(eval_run.wilson_interval(0, 1), (0.0, 0.793457))
+        self.assertIsNone(eval_run.wilson_interval(0, 0))
+        self.assertIsNone(eval_run.wilson_interval(1, 0))
+        self.assertIsNone(eval_run.wilson_interval(-1, 5))
+        self.assertIsNone(eval_run.wilson_interval(6, 5))
+        self.assertIsNone(eval_run.wilson_interval(True, 1))
+        self.assertIsNone(eval_run.wilson_interval(1, 1, z=0))
+        result = eval_run.wilson_result(8, 10)
+        self.assertEqual(result["successes"], 8)
+        self.assertEqual(result["trials"], 10)
+        self.assertEqual(result["z"], 1.96)
+        self.assertAlmostEqual(result["low"], 0.4902, places=4)
+        self.assertAlmostEqual(result["high"], 0.9433, places=4)
+        self.assertIsNone(eval_run.wilson_result(0, 0))
+
+    def test_wilson_recorded_in_result_trace_and_stdout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            fake = mock.Mock(return_value=("answer", "", 0, 1, False))
+            with mock.patch.multiple(eval_run, ROOT=root, SKILLS=root / "skills",
+                                      RESULTS=root / "results", TRACES=root / "traces",
+                                      STATS=root / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print") as printed:
+                status = eval_run.main(["run", "demo", "--run", "--model", "agent",
+                                         "--max-cases", "1", "--repeat", "2"])
+            self.assertEqual(status, 0)
+            records = [json.loads(path.read_text(encoding="utf-8"))
+                       for path in sorted((root / "results").glob("*/*.json"))]
+            self.assertEqual(len(records), 2)
+            expected = eval_run.wilson_result(2, 2)
+            for record in records:
+                self.assertIsNotNone(record["wilson_interval"])
+                self.assertEqual(record["wilson_interval"]["trials"], 2)
+            self.assertEqual(records[-1]["wilson_interval"], expected)
+            traces = [json.loads(line) for line in
+                       next((root / "traces").glob("*.jsonl")).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(traces), 2)
+            for trace in traces:
+                self.assertIn("wilson_interval", trace)
+                self.assertEqual(trace["wilson_interval"]["trials"], 2)
+            output = "\n".join(call.args[0] for call in printed.call_args_list
+                                if call.args and isinstance(call.args[0], str))
+            stats_lines = [line for line in output.splitlines() if line.startswith("eval_stats: ")]
+            self.assertEqual(len(stats_lines), 1)
+            stats = json.loads(stats_lines[0].split("eval_stats: ", 1)[1])
+            self.assertEqual(stats["attempts"], 2)
+            self.assertEqual(stats["passes"], 2)
+            self.assertEqual(stats["accepted"], 1)
+            self.assertEqual(stats["wilson_interval"], expected)
+            no_wilson = eval_run.trace_record("handoff", {"n": 1}, "opencode/x", 1, 2, "ok", "done")
+            self.assertNotIn("wilson_interval", no_wilson)
+
+    def test_holdout_file_excluded_from_tuning_and_used_by_holdout_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skill = root / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            holdout = root / "evals" / "golden" / "holdout.jsonl"
+            holdout.parent.mkdir(parents=True)
+            holdout.write_text(
+                json.dumps({"id": "demo#1", "prompt": "holdout prompt"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(eval_run.read_case_ids(holdout), {"demo#1"})
+            plain_ids = root / "ids.txt"
+            plain_ids.write_text("demo#2\n", encoding="utf-8")
+            self.assertEqual(eval_run.read_case_ids(plain_ids), {"demo#2"})
+            cases = eval_run.parse_cases(SAMPLE)
+            self.assertEqual([c["n"] for c in eval_run.select_cases(
+                cases, "demo", holdout_ids={"demo#1"})], [2])
+            self.assertEqual([c["n"] for c in eval_run.select_cases(
+                cases, "demo", exclude_ids={"demo#2"})], [1])
+            self.assertEqual([c["n"] for c in eval_run.select_cases(
+                cases, "demo", holdout_ids={"demo#1"}, holdout_only=True)], [1])
+            with self.assertRaises(ValueError):
+                eval_run.select_cases(cases, "demo", holdout_only=True)
+
+            prompts = []
+            def fake(prompt, model, cwd, timeout):
+                prompts.append(prompt)
+                return "answer", "", 0, 1, False
+
+            common = dict(ROOT=root, SKILLS=root / "skills", RESULTS=root / "results",
+                           TRACES=root / "traces", STATS=root / "stats.md", run_opencode=fake)
+            with mock.patch.multiple(eval_run, **common), \
+                    mock.patch("builtins.print") as printed:
+                status = eval_run.main(["run", "demo", "--run", "--model", "agent",
+                                         "--max-cases", "1",
+                                         "--holdout-file", str(holdout)])
+            self.assertEqual(status, 0)
+            self.assertEqual(prompts, ["«Простой вопрос.»"])
+            output = "\n".join(call.args[0] for call in printed.call_args_list
+                                if call.args and isinstance(call.args[0], str))
+            self.assertIn("holdout excluded", output)
+            self.assertIn("кейсов: 1", output)
+            self.assertNotIn("[1]", output)
+            with mock.patch.multiple(eval_run, **common), \
+                    mock.patch("builtins.print"):
+                status = eval_run.main(["run", "demo", "--run", "--model", "agent",
+                                         "--holdout-file", str(holdout), "--holdout-only"])
+            self.assertEqual(status, 0)
+            self.assertEqual(prompts[-1], "«Сделай X.»")
+            with mock.patch.multiple(eval_run, **common), \
+                    mock.patch("builtins.print"):
+                status = eval_run.main(["run", "demo", "--run", "--model", "agent",
+                                         "--exclude-ids-file", str(plain_ids)])
+            self.assertEqual(status, 0)
+            self.assertEqual(prompts[-1], "«Сделай X.»")
+            other = root / "other"
+            other_skill = other / "skills" / "demo"
+            other_skill.mkdir(parents=True)
+            (other_skill / "SKILL.md").write_text("guide", encoding="utf-8")
+            (other_skill / "evals.md").write_text(SAMPLE, encoding="utf-8")
+            with mock.patch.multiple(eval_run, ROOT=other, SKILLS=other / "skills",
+                                      RESULTS=other / "results", TRACES=other / "traces",
+                                      STATS=other / "stats.md", run_opencode=fake), \
+                    mock.patch("builtins.print") as printed:
+                status = eval_run.main(["run", "demo", "--holdout-only"])
+            self.assertEqual(status, 2)
+            output = "\n".join(call.args[0] for call in printed.call_args_list
+                                if call.args and isinstance(call.args[0], str))
+            self.assertIn("holdout file missing", output)
+
 
 if __name__ == "__main__":
     unittest.main()
