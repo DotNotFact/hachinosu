@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Bee captain draft placeholder logo">
+  <rect width="240" height="240" rx="32" fill="#14213d"/>
+  <ellipse cx="66" cy="122" rx="42" ry="25" fill="#cfe8ff" transform="rotate(-25 66 122)"/>
+  <ellipse cx="174" cy="122" rx="42" ry="25" fill="#cfe8ff" transform="rotate(25 174 122)"/>
+  <ellipse cx="120" cy="137" rx="52" ry="62" fill="#ffc53d"/>
+  <path d="M73 153h94M82 176h76" stroke="#222" stroke-width="13"/>
+  <circle cx="101" cy="121" r="9" fill="#222"/>
+  <circle cx="139" cy="121" r="9" fill="#222"/>
+  <path d="M104 137q16 13 32 0" fill="none" stroke="#222" stroke-width="5"/>
+  <path d="M47 91Q70 75 79 46Q120 22 161 46Q170 75 193 91Q120 72 47 91Z" fill="#7b2d26" stroke="#ffd166" stroke-width="4"/>
+  <path d="M120 44l13 8v15l-13 8-13-8V52Z" fill="#ffd166"/>
+  <text x="120" y="225" text-anchor="middle" font-family="monospace" font-size="13" fill="#ff8fa3">DRAFT PLACEHOLDER</text>
+</svg>

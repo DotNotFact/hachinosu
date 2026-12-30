@@ -1,0 +1,78 @@
+[
+  {
+    "path": "tools/routing.py",
+    "function": "norm",
+    "goal": "Normalize the four dash characters U+2011, U+2013, U+2014 and U+2212 to ASCII hyphens before tokenizing. Keep the regex unchanged.",
+    "examples": [
+      ["Proof—of—Work", "proof-of-work"],
+      ["CHECK−PATH", "check-path"],
+      [
+        "PROOF‑OF‑WORK",
+        "proof-of-work"
+      ],
+      [
+        "CHECK–PATH",
+        "check-path"
+      ],
+      [
+        "Привет!",
+        "привет"
+      ]
+    ],
+    "holdout": [
+      ["сайт—магазин−тест", "сайт-магазин-тест"],
+      [
+        " A‑B–C! ",
+        "a-b-c"
+      ],
+      [
+        "Проверь–Файл",
+        "проверь-файл"
+      ],
+      [
+        "a.b",
+        "a b"
+      ],
+      [
+        "",
+        ""
+      ]
+    ]
+  },
+  {
+    "path": "tools/skill_text.py",
+    "function": "normalize",
+    "goal": "Collapse runs of Unicode whitespace into one ASCII space including newlines and tabs. Preserve letter case. Use ' '.join(s.split()).",
+    "examples": [
+      [
+        " Test\t   me ",
+        "Test me"
+      ],
+      [
+        "one\ntwo",
+        "one two"
+      ]
+    ],
+    "holdout": [
+      [
+        "Не   использовать",
+        "Не использовать"
+      ],
+      [
+        "\r\nABC  XYZ",
+        "ABC XYZ"
+      ],
+      [
+        "",
+        ""
+      ]
+    ]
+  },
+  {
+    "path": "tools/workspace.py",
+    "function": "normalize_task",
+    "goal": "Collapse Unicode whitespace using split and join with a single ASCII space. Preserve casefold for task routing.",
+    "examples": [["БАЗА   данных", "база данных"], ["  Рекламное\nвидео ", "рекламное видео"]],
+    "holdout": [["Откат\tверсии", "откат версии"], [" Straße \nTEST", "strasse test"], ["", ""]]
+  }
+]

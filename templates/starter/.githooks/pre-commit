@@ -1,0 +1,4 @@
+#!/bin/sh
+# Гейт на коммиты: активируется один раз - git config core.hooksPath .githooks
+ROOT=$(git rev-parse --show-toplevel)
+pwsh -NoProfile -File "$ROOT/hooks/verify.ps1" || exit 1

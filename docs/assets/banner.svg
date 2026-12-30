@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" role="img" aria-label="Hachinosu draft placeholder banner">
+  <rect width="1200" height="320" fill="#14213d"/>
+  <path d="M0 260 Q150 230 300 260 T600 260 T900 260 T1200 260 V320 H0Z" fill="#1d4e89"/>
+  <path d="M790 270 Q930 190 1090 270Z" fill="#8d5524"/>
+  <g fill="#f4a300" stroke="#5c3b00" stroke-width="4">
+    <path d="M900 150l35-20 35 20v40l-35 20-35-20Z"/>
+    <path d="M970 150l35-20 35 20v40l-35 20-35-20Z"/>
+    <path d="M935 90l35-20 35 20v40l-35 20-35-20Z"/>
+  </g>
+  <text x="70" y="140" font-family="sans-serif" font-size="88" font-weight="700" fill="#ffd166">HACHINOSU</text>
+  <text x="74" y="190" font-family="sans-serif" font-size="28" fill="#ffffff">Улей с проверяемыми контрактами</text>
+  <text x="74" y="236" font-family="monospace" font-size="20" fill="#ff8fa3">DRAFT PLACEHOLDER</text>
+</svg>

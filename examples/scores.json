@@ -1,0 +1,4 @@
+{
+  "held_in": {"baseline": {"case-1": false}, "candidate": {"case-1": true}},
+  "held_out": {"baseline": {"case-2": true}, "candidate": {"case-2": true}}
+}
