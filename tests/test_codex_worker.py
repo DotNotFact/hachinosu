@@ -122,9 +122,14 @@ class WorkerTests(unittest.TestCase):
         probe = ("import os, sys; "
                  "sys.exit(any(key in os.environ for key in ('OPENAI_API_KEY', 'CODEX_API_KEY')) "
                  "or sys.stdin.buffer.read() != b'synthetic input')")
-        with patch.dict(os.environ, OPENAI_API_KEY="synthetic", CODEX_API_KEY="synthetic"):
+        env = dict(os.environ, OPENAI_API_KEY="synthetic", CODEX_API_KEY="synthetic")
+        # Restoring a patch.dict on Windows loses empty entries in the native environment.
+        with patch.object(os, "environ", env), patch.object(
+            worker.subprocess, "Popen", wraps=worker.subprocess.Popen
+        ) as popen:
             self.assertEqual(worker.invoke([sys.executable, "-B", "-c", probe], Path.cwd(), 5,
                                            b"synthetic input"), (0, b"", b""))
+        self.assertIsNotNone(popen.call_args.kwargs.get("env"))
 
 
 if __name__ == "__main__":
