@@ -240,9 +240,27 @@ class OrchestrationTests(unittest.TestCase):
             run.record("push-intent", push_intent=self.sha)
             with patch.object(flow, "remote_ref", return_value=None):
                 result = run.resolve_push("process exited before invoking Git")
-            self.assertEqual(result["event"], "push-resolved-absent")
+            self.assertEqual(result["event"], "push-resolved-without-change")
             self.assertIsNone(result["push_intent"])
             self.assertTrue(run.release()["released"])
+
+    def test_corrected_commit_updates_same_pr_only_after_new_evidence(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            old_head = self.change(run, "first")
+            old_pr = dict(number=17, state="OPEN", headRefOid=old_head)
+            run.record("pr-observed", pr=old_pr)
+            head = self.change(run, "fix")
+            new_pr = dict(old_pr, headRefOid=head)
+            with self.assertRaisesRegex(flow.Blocked, "^test-and-review-required$"):
+                run.publish("demo")
+            run.test([sys.executable, "-B", "-c", "print('pass')"], 10)
+            run.review("other", head, "independent report", "pass")
+            with patch.object(run, "pr", side_effect=[old_pr, new_pr]), patch.object(
+                    run, "push") as push, patch.object(flow, "gh") as create:
+                self.assertEqual(run.publish("demo")["pr"], new_pr)
+                push.assert_called_once_with(head, expected=old_head)
+                create.assert_not_called()
 
 
 if __name__ == "__main__":

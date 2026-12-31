@@ -412,6 +412,19 @@ class Run:
             raise Blocked("pr-identity-mismatch")
         return row
 
+    def push(self, head, expected=None):
+        remote = remote_ref(self.path, self.repo, self.ref, missing=True)
+        if remote != head:
+            if remote != expected:
+                raise Blocked("remote-branch-conflict")
+            self.record("push-intent", push_intent=head, push_expected=expected)
+            git(self.path, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
+                f"--force-with-lease={self.ref}:{expected or ''}", github_url(self.path, self.repo),
+                f"{head}:{self.ref}")
+            if remote_ref(self.path, self.repo, self.ref) != head:
+                raise Blocked("push-effect-uncertain")
+        self.record("push-observed", push_intent=None, pushed_head=head)
+
     def publish(self, title):
         head = self.head()
         pending_push = self.state.get("push_intent")
@@ -419,7 +432,7 @@ class Run:
             observed = remote_ref(self.path, self.repo, self.ref, missing=True)
             if observed == pending_push:
                 self.record("push-observed", push_intent=None, pushed_head=observed)
-            elif observed or head != pending_push:
+            elif observed != self.state.get("push_expected") or head != pending_push:
                 raise Blocked("push-effect-uncertain")
         if head == self.state["base"]:
             raise Blocked("empty-change")
@@ -431,26 +444,26 @@ class Run:
             raise Blocked("test-and-review-required")
         pr = self.pr()
         if pr:
-            if pr["headRefOid"] != head or pr["state"] not in ("OPEN", "MERGED"):
+            if pr["headRefOid"] == head and pr["state"] in ("OPEN", "MERGED"):
+                return self.record("pr-observed", pr=pr, pr_intent=None, push_intent=None)
+            previous = self.state.get("pr", {})
+            old_head = pr["headRefOid"]
+            if (pr["state"] != "OPEN" or not SHA.fullmatch(old_head)
+                    or previous.get("number") != pr["number"] or previous.get("headRefOid") != old_head
+                    or git(self.path, "merge-base", "--is-ancestor", old_head, head,
+                           allowed=(0, 1, 128)).returncode != 0):
                 raise Blocked("pr-head-or-state-mismatch")
-            return self.record("pr-observed", pr=pr, pr_intent=None, push_intent=None)
+            self.publish_preconditions()
+            self.push(head, expected=old_head)
+            updated = self.pr()
+            if (not updated or updated["number"] != pr["number"]
+                    or updated["headRefOid"] != head or updated["state"] != "OPEN"):
+                raise Blocked("pr-update-pending")
+            return self.record("pr-updated", pr=updated, ci=None)
         if self.state.get("pr") or self.state.get("pr_intent"):
             raise Blocked("pr-effect-uncertain")
-        if self.plan["issue_state"] != "OPEN":
-            raise Blocked("issue-not-open")
-        if self.plan["upstream"] != self.state["base"]:
-            raise Blocked("upstream-advanced")
-        remote = remote_ref(self.path, self.repo, self.ref, missing=True)
-        if remote not in (None, head):
-            raise Blocked("remote-branch-conflict")
-        if remote is None:
-            self.record("push-intent", push_intent=head)
-            git(self.path, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
-                f"--force-with-lease={self.ref}:", github_url(self.path, self.repo),
-                f"{head}:{self.ref}")
-            if remote_ref(self.path, self.repo, self.ref) != head:
-                raise Blocked("push-effect-uncertain")
-        self.record("push-observed", push_intent=None, pushed_head=head)
+        self.publish_preconditions()
+        self.push(head)
         self.record("pr-intent", pr_intent=head)
         body = (f"Refs #{self.issue}\n\nVerified commit: {head}\n\n"
                 f"<!-- hachi-orchestrate: {self.repo.lower()}#{self.issue} -->")
@@ -460,6 +473,12 @@ class Run:
         if not pr or pr["headRefOid"] != head or pr["state"] != "OPEN":
             raise Blocked("pr-effect-uncertain")
         return self.record("pr-observed", pr=pr, pr_intent=None)
+
+    def publish_preconditions(self):
+        if self.plan["issue_state"] != "OPEN":
+            raise Blocked("issue-not-open")
+        if self.plan["upstream"] != self.state["base"]:
+            raise Blocked("upstream-advanced")
 
     def ci(self, workflow):
         pr = self.pr()
@@ -494,9 +513,9 @@ class Run:
         observed = remote_ref(self.path, self.repo, self.ref, missing=True)
         if observed == pending:
             return self.record("push-observed", push_intent=None, pushed_head=observed)
-        if observed:
+        if observed != self.state.get("push_expected"):
             raise Blocked("remote-branch-conflict")
-        return self.record("push-resolved-absent", push_intent=None, resolution=evidence)
+        return self.record("push-resolved-without-change", push_intent=None, resolution=evidence)
 
     def release(self):
         if self.state["ready"]:
