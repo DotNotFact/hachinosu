@@ -113,6 +113,11 @@ def github_url(path, repo):
         _, separator, prefix = row.partition(b"\n")
         if separator and url.encode().startswith(prefix):
             raise Blocked("github-url-rewrite")
+    fetch_url = value(git(path, "ls-remote", "--get-url", url))
+    push_url = git(path, "remote", "get-url", "--push", "--all", url, allowed=(0, 2))
+    if fetch_url != url or push_url.returncode == 0:
+        # A Git remote can use the literal URL as its configured name.
+        raise Blocked("github-url-rewrite")
     return url
 
 
@@ -482,6 +487,17 @@ class Run:
                              "--json", "databaseId,headSha,status,conclusion,url"))
         return runs[0] if runs and runs[0]["headSha"] == head else None
 
+    def resolve_push(self, evidence):
+        pending = self.state.get("push_intent")
+        if not pending or not evidence.strip() or self.state.get("pr_intent"):
+            raise Blocked("no-resolvable-push")
+        observed = remote_ref(self.path, self.repo, self.ref, missing=True)
+        if observed == pending:
+            return self.record("push-observed", push_intent=None, pushed_head=observed)
+        if observed:
+            raise Blocked("remote-branch-conflict")
+        return self.record("push-resolved-absent", push_intent=None, resolution=evidence)
+
     def release(self):
         if self.state["ready"]:
             self.head()
@@ -520,7 +536,7 @@ def main(argv=None):
     parser.add_argument("--title")
     parser.add_argument("--workflow", default="ci.yml")
     parser.add_argument("action", choices=("plan", "doctor", "prepare", "recover", "status", "test", "review",
-                                           "publish", "ci", "release", "resolve-test"))
+                                           "publish", "ci", "release", "resolve-test", "resolve-push"))
     parser.add_argument("project")
     parser.add_argument("issue", type=int)
     control = list(sys.argv[1:] if argv is None else argv)
@@ -589,6 +605,8 @@ def main(argv=None):
                         result = run.publish(args.title)
                     elif action == "ci":
                         result = run.ci(args.workflow)
+                    elif action == "resolve-push" and args.evidence:
+                        result = run.resolve_push(args.evidence)
                     elif action == "resolve-test" and args.evidence and run.state["attempts"]:
                         item = run.state["attempts"][-1]
                         if item["status"] not in ("running", "uncertain"):

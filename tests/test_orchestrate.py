@@ -121,6 +121,11 @@ class OrchestrationTests(unittest.TestCase):
                 self.git("config", key, prefix)
                 with self.assertRaisesRegex(flow.Blocked, "^github-url-rewrite$"):
                     flow.github_url(self.source, self.repo)
+        self.git("config", "--unset", key)
+        url = f"https://github.com/{self.repo}.git"
+        self.git("config", f"remote.{url}.url", "https://example.invalid/")
+        with self.assertRaisesRegex(flow.Blocked, "^github-url-rewrite$"):
+            flow.github_url(self.source, self.repo)
 
     def test_merged_ci_needs_proven_main_and_passed_main_check(self):
         ci = dict(pr={"state": "MERGED"}, run={"conclusion": "success"},
@@ -227,6 +232,16 @@ class OrchestrationTests(unittest.TestCase):
                     run.publish("demo")
             self.assertIsNone(run.state["push_intent"])
             self.assertEqual(run.state["pushed_head"], head)
+            self.assertTrue(run.release()["released"])
+
+    def test_absent_push_can_be_resolved_after_confirmed_process_exit(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            run.record("push-intent", push_intent=self.sha)
+            with patch.object(flow, "remote_ref", return_value=None):
+                result = run.resolve_push("process exited before invoking Git")
+            self.assertEqual(result["event"], "push-resolved-absent")
+            self.assertIsNone(result["push_intent"])
             self.assertTrue(run.release()["released"])
 
 
