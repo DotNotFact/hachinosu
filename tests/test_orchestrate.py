@@ -262,6 +262,38 @@ class OrchestrationTests(unittest.TestCase):
                 push.assert_called_once_with(head, expected=old_head)
                 create.assert_not_called()
 
+    def test_reconciled_update_clears_previous_commit_ci(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            old_head = self.change(run, "first")
+            old_pr = dict(number=17, state="OPEN", headRefOid=old_head)
+            run.record("ci-observed", pr=old_pr, ci={"pr": old_pr, "run": {"headSha": old_head}})
+            head = self.change(run, "fix")
+            run.test([sys.executable, "-B", "-c", "print('pass')"], 10)
+            run.review("other", head, "independent report", "pass")
+            run.record("push-intent", push_intent=head, push_expected=old_head)
+            mismatched = dict(old_pr, number=18, headRefOid=head)
+            with patch.object(run, "pr", return_value=mismatched), patch.object(
+                    flow, "remote_ref", return_value=head):
+                with self.assertRaisesRegex(flow.Blocked, "^pr-identity-mismatch$"):
+                    run.publish("demo")
+            new_pr = dict(old_pr, headRefOid=head)
+            with patch.object(run, "pr", return_value=new_pr):
+                result = run.publish("demo")
+            self.assertEqual(result["pr"], new_pr)
+            self.assertIsNone(result["ci"])
+
+    def test_ci_does_not_consume_unresolved_push(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            pending = "1" * 40
+            run.record("push-intent", push_intent=pending)
+            with patch.object(run, "pr") as lookup:
+                with self.assertRaisesRegex(flow.Blocked, "^publish-reconciliation-required$"):
+                    run.ci("ci.yml")
+                lookup.assert_not_called()
+            self.assertEqual(run.state["push_intent"], pending)
+
 
 if __name__ == "__main__":
     unittest.main()

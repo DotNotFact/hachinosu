@@ -412,6 +412,19 @@ class Run:
             raise Blocked("pr-identity-mismatch")
         return row
 
+    def check_pr_number(self, pr):
+        previous = self.state.get("pr")
+        if previous and previous["number"] != pr["number"]:
+            raise Blocked("pr-identity-mismatch")
+
+    def observe_pr(self, pr, event="pr-observed"):
+        self.check_pr_number(pr)
+        ci = self.state.get("ci")
+        if ci and (ci["pr"]["number"] != pr["number"]
+                   or ci["pr"]["headRefOid"] != pr["headRefOid"]):
+            ci = None
+        return self.record(event, pr=pr, pr_intent=None, push_intent=None, ci=ci)
+
     def push(self, head, expected=None):
         remote = remote_ref(self.path, self.repo, self.ref, missing=True)
         if remote != head:
@@ -445,7 +458,7 @@ class Run:
         pr = self.pr()
         if pr:
             if pr["headRefOid"] == head and pr["state"] in ("OPEN", "MERGED"):
-                return self.record("pr-observed", pr=pr, pr_intent=None, push_intent=None)
+                return self.observe_pr(pr)
             previous = self.state.get("pr", {})
             old_head = pr["headRefOid"]
             if (pr["state"] != "OPEN" or not SHA.fullmatch(old_head)
@@ -459,7 +472,7 @@ class Run:
             if (not updated or updated["number"] != pr["number"]
                     or updated["headRefOid"] != head or updated["state"] != "OPEN"):
                 raise Blocked("pr-update-pending")
-            return self.record("pr-updated", pr=updated, ci=None)
+            return self.observe_pr(updated, "pr-updated")
         if self.state.get("pr") or self.state.get("pr_intent"):
             raise Blocked("pr-effect-uncertain")
         self.publish_preconditions()
@@ -472,7 +485,7 @@ class Run:
         pr = self.pr()
         if not pr or pr["headRefOid"] != head or pr["state"] != "OPEN":
             raise Blocked("pr-effect-uncertain")
-        return self.record("pr-observed", pr=pr, pr_intent=None)
+        return self.observe_pr(pr)
 
     def publish_preconditions(self):
         if self.plan["issue_state"] != "OPEN":
@@ -481,10 +494,13 @@ class Run:
             raise Blocked("upstream-advanced")
 
     def ci(self, workflow):
+        if self.state.get("push_intent") or self.state.get("pr_intent"):
+            raise Blocked("publish-reconciliation-required")
         pr = self.pr()
         head = self.head()
         if not pr or pr["headRefOid"] != head:
             raise Blocked("pr-head-mismatch")
+        self.check_pr_number(pr)
         runs = self.ci_runs(workflow, head, self.branch, "pull_request")
         main = self.plan["upstream"]
         merge = (pr["mergeCommit"] or {}).get("oid")
@@ -497,7 +513,7 @@ class Run:
         final_pr = self.pr()
         if final_pr != pr or remote_ref(self.source, self.repo, "refs/heads/main") != main:
             raise Blocked("github-state-changed")
-        return self.record("ci-observed", ci=dict(pr=pr, run=runs, main=main,
+        return self.record("ci-observed", pr=pr, ci=dict(pr=pr, run=runs, main=main,
                            merged_into_main=merged_into_main, main_run=main_run))
 
     def ci_runs(self, workflow, head, branch, event):
