@@ -22,8 +22,12 @@ class HachiTests(unittest.TestCase):
         self.assertIn("domain", names)
         for name in names | {"help", "export"}:
             self.assertIn("hachi " + name, guide)
-        for folder in (ROOT, ROOT / "templates/starter"):
-            self.assertFalse(list((folder / ".github/workflows").glob("*.y*ml")))
+
+    def test_only_exported_kit_enables_public_ci(self):
+        workflows = set(path.name for path in (ROOT / ".github/workflows").glob("*.y*ml"))
+        source = (ROOT / "scripts/export-kit.py").is_file()
+        self.assertEqual(workflows, set() if source else {"orchestrate.yml"})
+        self.assertFalse(list((ROOT / "templates/starter/.github/workflows").glob("*.y*ml")))
 
     def test_check_command_runs_tier_runner_help(self):
         pwsh = shutil.which("pwsh")

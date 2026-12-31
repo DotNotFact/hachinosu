@@ -16,6 +16,20 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = Path("templates/public/manifest.sha256")
 
 
+def matches(contents, expected):
+    if hashlib.sha256(contents).hexdigest() == expected:
+        return True
+    if b"\r\n" not in contents:
+        return False
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    # Export pins UTF-8 text with LF. Git can materialize it with Windows CRLF.
+    normalized = text.replace("\r\n", "\n").encode("utf-8")
+    return hashlib.sha256(normalized).hexdigest() == expected
+
+
 def check(root, manifest):
     root = Path(root)
     manifest = Path(manifest)
@@ -40,8 +54,7 @@ def check(root, manifest):
         if path.is_symlink():
             problems.append(f"symlink: {name}")
             continue
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        if actual != digest:
+        if not matches(path.read_bytes(), digest):
             problems.append(f"hash mismatch: {name}")
         count += 1
     return count, problems
