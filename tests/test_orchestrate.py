@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
@@ -53,11 +54,11 @@ class OrchestrationTests(unittest.TestCase):
     def run_for(self, number=12, worker="writer"):
         return flow.Run(self.plan(number), self.store, worker)
 
-    def prepare(self):
+    def prepare(self, role="implementation"):
         run = self.run_for()
         with flow.writer(run.project):
             run.load(write=True)
-            run.prepare(["src"], "implementation")
+            run.prepare(["src"], role)
         return run
 
     def test_plan_distinguishes_clones_without_creating_state(self):
@@ -161,6 +162,118 @@ class OrchestrationTests(unittest.TestCase):
         flow.git(run.path, "add", "src")
         flow.git(run.path, "commit", "-m", contents)
         return run.head()
+
+    def dispatch_args(self, commit):
+        prompt = self.root / "task.txt"
+        prompt.write_text("synthetic input", encoding="utf-8")
+        return ["dispatch", "demo", "12", "--profile", str(self.profile_path), "--worker", "writer",
+                "--commit", commit, "--prompt-file", str(prompt), "--timeout", "10"]
+
+    def dispatch(self, args):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = flow.main(args)
+        return code, json.loads(stdout.getvalue())
+
+    def test_dispatch_requires_reserved_supported_role_and_exact_clean_head(self):
+        args = self.dispatch_args(self.sha)
+        with patch.object(flow.codex_worker, "preflight") as preflight:
+            self.assertEqual(self.dispatch(args), (2, {"error": "run-not-active"}))
+            self.assertFalse(self.store.exists())
+            self.prepare()
+            self.assertEqual(self.dispatch(args), (2, {"error": "codex-read-only-role-required"}))
+            run = self.run_for()
+            with flow.writer(run.project):
+                run.load(write=True)
+                run.record("fixture", role="research")
+                head = self.change(run, "feature")
+            self.assertEqual(self.dispatch(args), (2, {"error": "codex-commit-mismatch"}))
+            (run.path / "untracked").write_text("dirty", encoding="utf-8")
+            self.assertEqual(self.dispatch(self.dispatch_args(head)), (2, {"error": "worktree-dirty"}))
+            preflight.assert_not_called()
+
+    def test_dispatch_records_private_result_without_approving_review_or_repeating(self):
+        run = self.prepare("review")
+        with flow.writer(run.project):
+            head = self.change(run, "reviewed change")
+            run.record("fixture", model="persisted-model", effort="medium")
+            run.test([sys.executable, "-B", "-c", "pass"], 10)
+
+        def finish(exe, cwd, model, effort, prompt, timeout):
+            checkpoint = flow.Checkpoint(run.directory).load()["data"]
+            attempt = checkpoint["dispatches"][-1]
+            self.assertEqual(checkpoint["event"], "codex-dispatch-intent")
+            self.assertEqual(attempt["status"], "running")
+            self.assertEqual(attempt["prompt_sha256"], hashlib.sha256(prompt).hexdigest())
+            self.assertEqual((exe, cwd, model, effort, timeout),
+                             ("codex", run.path, "persisted-model", "medium", 10))
+            self.assertIn(b"synthetic input", prompt)
+            return b"PASS\n", dict(usage={"input_tokens": 9, "output_tokens": 2},
+                                   reported_model=None, reported_effort=None, elapsed_ms=1)
+
+        args = self.dispatch_args(head)
+        with (patch.object(flow.codex_worker, "preflight", return_value=("codex", "0.180.0")) as preflight,
+              patch.object(flow.codex_worker, "run", side_effect=finish) as execute):
+            result, state = self.dispatch(args)
+            self.assertEqual(result, 0)
+            attempt = state["dispatches"][-1]
+            self.assertEqual(attempt["status"], "completed")
+            self.assertEqual(attempt["commit"], head)
+            self.assertEqual(attempt["requested_model"], "persisted-model")
+            self.assertIsNone(attempt["reported_model"])
+            self.assertEqual(Path(attempt["response_path"]).read_bytes(), b"PASS\n")
+            self.assertEqual(attempt["response_sha256"], hashlib.sha256(b"PASS\n").hexdigest())
+            self.assertNotIn("review", state)
+            journal = (run.directory / "journal.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("synthetic input", journal)
+            self.assertNotIn("PASS", journal)
+            self.assertEqual(self.dispatch(args), (2, {"error": "codex-already-dispatched"}))
+            preflight.assert_called_once()
+            execute.assert_called_once()
+        with flow.writer(run.project):
+            run.load(write=True)
+            with self.assertRaisesRegex(flow.Blocked, "^test-and-review-required$"):
+                run.publish("demo")
+
+    def test_timed_out_dispatch_blocks_new_head_without_rerunning(self):
+        run = self.prepare("research")
+        args = self.dispatch_args(self.sha)
+        error = flow.codex_worker.WorkerError("codex-timeout", uncertain=True)
+        with (patch.object(flow.codex_worker, "preflight", return_value=("codex", "0.180.0")),
+              patch.object(flow.codex_worker, "run", side_effect=error) as execute):
+            code, state = self.dispatch(args)
+            attempt = state["dispatches"][-1]
+            self.assertEqual((code, attempt["status"], attempt["error"]), (1, "uncertain", "codex-timeout"))
+            self.assertNotIn("response_path", attempt)
+            with flow.writer(run.project):
+                run.load(write=True)
+                head = self.change(run, "new head")
+            self.assertEqual(self.dispatch(self.dispatch_args(head)), (2, {"error": "codex-effect-uncertain"}))
+            execute.assert_called_once()
+
+    def test_process_crash_preserves_dispatch_intent_without_retry(self):
+        run = self.prepare("architecture")
+        args = self.dispatch_args(self.sha)
+        script = ("import os, sys; sys.path.insert(0, sys.argv[1]); import orchestrate as o; "
+                  "o.codex_worker.preflight = lambda cwd: ('codex', '0.180.0'); "
+                  "o.codex_worker.run = lambda *args: os._exit(73); sys.exit(o.main(sys.argv[2:]))")
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(TOOLS), *args],
+                               capture_output=True, timeout=25, check=False)
+        self.assertEqual(child.returncode, 73, child.stderr.decode())
+        self.assertEqual(run.load()["dispatches"][-1]["status"], "running")
+        common = ["demo", "12", "--profile", str(self.profile_path), "--worker", "writer"]
+        with patch.object(flow.codex_worker, "preflight") as preflight:
+            self.assertEqual(self.dispatch(args), (2, {"error": "codex-effect-uncertain"}))
+            self.assertEqual(self.dispatch(["release", *common]), (2, {"error": "unresolved-effect"}))
+            resolve = ["resolve-dispatch", *common, "--evidence", "synthetic process exit 73"]
+            self.assertEqual(self.dispatch([*resolve, "--commit", "1" * 40]),
+                             (2, {"error": "no-unresolved-dispatch"}))
+            code, state = self.dispatch([*resolve, "--commit", self.sha])
+            self.assertEqual((code, state["dispatches"][-1]["status"]), (0, "interrupted"))
+            self.assertEqual(self.dispatch(args), (2, {"error": "codex-already-dispatched"}))
+            code, state = self.dispatch(["release", *common])
+            self.assertEqual((code, state["released"]), (0, True))
+            preflight.assert_not_called()
 
     def test_attempt_circuit_breaker_and_review_bound_to_sha(self):
         run = self.prepare()
