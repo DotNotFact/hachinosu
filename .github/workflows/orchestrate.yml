@@ -20,3 +20,4 @@ jobs:
       - run: python -B tools/manifest-check.py
       - run: python -B -m unittest discover -s tests -p test_manifest_check.py -v
       - run: python -B -m unittest discover -s tests -p test_orchestrate.py -v
+      - run: python -B -m unittest discover -s tests -p test_codex_worker.py -v
