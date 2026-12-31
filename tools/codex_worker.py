@@ -50,8 +50,8 @@ def invoke(argv, cwd, timeout, prompt=b""):
                 kill_process_tree(proc)
                 try:
                     proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+                except subprocess.TimeoutExpired as cleanup_error:
+                    raise WorkerError("codex-timeout", uncertain=True) from cleanup_error
                 raise WorkerError("codex-timeout", uncertain=True) from exc
             except KeyboardInterrupt:
                 kill_process_tree(proc)
