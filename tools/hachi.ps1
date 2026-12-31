@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-if ($Extra -and $Command -notin 'pipeline','domain','new','init','update','rollback','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task','verify','frontier-brief','junk') { throw 'Unexpected arguments' }
+if ($Extra -and $Command -notin 'pipeline','orchestrate','domain','new','init','update','rollback','perpetual','agents','harness-audit','arch-lint','harness-profile','check','context','skill','task','verify','frontier-brief','junk') { throw 'Unexpected arguments' }
 $root = Split-Path $PSScriptRoot -Parent
 $env:PYTHONUTF8 = '1'
 
@@ -40,6 +40,12 @@ function Update-Links {
 }
 
 switch ($Command.ToLower()) {
+    'orchestrate' {
+        $options = @()
+        if ($Target) { $options += $Target }
+        & (Get-Python) -B -X utf8 "$root/tools/orchestrate.py" @options @Extra
+        exit $LASTEXITCODE
+    }
     { $_ -in 'new','pack','plan','freshness','update','rollback' } {
         $options = @($Command.ToLower())
         if ($Target) { $options += $Target }
@@ -430,6 +436,7 @@ hachi - единый вход Hachinosu
   hachi doctor        здоровье окружения и восстановление после сбоя
   hachi goal          текущая цель прогона (state\goal.md)
   hachi pipeline      управление раундами в Orca (develop | run 3 | stop | status | route "запрос")
+  hachi orchestrate   рабочая копия, исполнитель, тесты, ревью и PR по номеру issue
   hachi perpetual     бесконечная задача качества: run [--rounds N] | daemon | stop | status | dashboard
   hachi resume        восстановить контекст после сна/сбоя: цель, следы, git status
   hachi loop [on|off] включить/выключить постоянный цикл (automation) и его статус

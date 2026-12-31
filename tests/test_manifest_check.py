@@ -21,6 +21,8 @@ class ManifestCheckTests(unittest.TestCase):
             manifest = root / "manifest.sha256"
             manifest.write_text(f"{digest}  a.txt\n", encoding="ascii")
             self.assertEqual(manifest_check.check(root, manifest), (1, []))
+            (root / "a.txt").write_bytes(b"a\r\n")
+            self.assertEqual(manifest_check.check(root, manifest), (1, []))
             (root / "b.txt").write_bytes(b"b\n")
             digest_b = hashlib.sha256(b"b\n").hexdigest()
             manifest.write_text(f"{digest}  a.txt\n{digest_b}  b.txt\n", encoding="ascii")
