@@ -2,6 +2,8 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -84,6 +86,12 @@ class OrchestrationTests(unittest.TestCase):
             ("fatal: Could not resolve host: example.invalid", "dns"),
             ("HTTP 401: private-value", "account"),
             ("fatal: failed to connect", "network"),
+            ("Get https://api.github.com: dial tcp 127.0.0.1:443: i/o timeout", "network"),
+            ("dial tcp 127.0.0.1:443: connectex: No connection could be made because the "
+             "target machine actively refused it.", "network"),
+            ("fatal: unable to access URL: Recv failure: Connection was reset", "network"),
+            ("HTTP 403: dial tcp 127.0.0.1:443: i/o timeout", "account"),
+            ("Permission denied: Recv failure: Connection was reset", "filesystem-access"),
         ]:
             with self.subTest(kind=kind), patch("subprocess.run", return_value=
                     subprocess.CompletedProcess([], 1, b"", error.encode())):
@@ -92,6 +100,40 @@ class OrchestrationTests(unittest.TestCase):
         self.git("remote", "remove", "origin")
         with self.assertRaisesRegex(flow.Blocked, "^origin-missing$"):
             flow.project_plan(self.profile, "demo", 12)
+
+    def test_delivery_unreachable_remote_reports_local_only(self):
+        # A bound socket with no listener refuses Git's connection to the proxy.
+        with socket.socket() as proxy:
+            proxy.bind(("127.0.0.1", 0))
+            env = dict(flow._git_env(), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.proxy",
+                       GIT_CONFIG_VALUE_0=f"http://127.0.0.1:{proxy.getsockname()[1]}",
+                       NO_PROXY="", no_proxy="")
+            code = None
+            for action, options in (("plan", ["--online"]), ("publish", ["--title", "demo"]),
+                                    ("ci", [])):
+                with self.subTest(action=action):
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(TOOLS / "orchestrate.py"), action, "demo", "12",
+                         "--profile", str(self.profile_path), "--worker", "writer", *options],
+                        env=env, cwd=self.root, capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr.decode())
+                    report = json.loads(result.stdout)
+                    if action == "plan":
+                        code = report["error"]
+                        self.assertIn(code, ("network", "proxy"))
+                        self.assertEqual(report, {"error": code})
+                    else:
+                        self.assertEqual(report, {
+                            "error": code, "evidence_scope": "local-only", "remote_outcome": "unverified",
+                        })
+                    self.assertFalse(self.store.exists())
+
+        self.git("remote", "remove", "origin")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(flow.main(["ci", "demo", "12", "--profile", str(self.profile_path)]), 2)
+        self.assertEqual(json.loads(output.getvalue()), {"error": "origin-missing"})
 
     def test_writer_and_scope_refuse_second_assignment(self):
         first = self.prepare()
@@ -346,6 +388,71 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIsNone(run.state["push_intent"])
             self.assertEqual(run.state["pushed_head"], head)
             self.assertTrue(run.release()["released"])
+
+    def test_delivery_transport_failure_after_push_keeps_reconciliation(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            head = self.change(run, "feature")
+            run.test([sys.executable, "-B", "-c", "print('pass')"], 10)
+            run.review("other", head, "independent report", "pass")
+
+        git = flow.git
+
+        def fake_push(path, *args, **kwargs):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return git(path, *args, **kwargs)
+
+        args = ["publish", "demo", "12", "--profile", str(self.profile_path),
+                "--worker", "writer", "--title", "demo"]
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              patch.object(flow, "remote_ref", side_effect=[self.sha, None, blocked]),
+              patch.object(flow, "gh", side_effect=["operator", "OPEN", "[]"]) as gh,
+              patch.object(flow, "git", side_effect=fake_push)):
+            self.assertEqual(flow.main(args), 2)
+        self.assertEqual(json.loads(output.getvalue()), {"error": "network"})
+        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(run.load()["push_intent"], head)
+
+    def test_delivery_preflight_checks_existing_checkpoint_for_unresolved_effects(self):
+        run = self.prepare()
+        state_path = run.directory / "state.json"
+        journal_path = run.directory / "journal.jsonl"
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        for action, intent in (("publish", None), ("publish", "push_intent"), ("ci", "pr_intent")):
+            with self.subTest(action=action, intent=intent):
+                if intent:
+                    with flow.writer(run.project):
+                        intents = dict(push_intent=None, pr_intent=None)
+                        intents[intent] = self.sha
+                        run.record("pending", **intents)
+                before = (state_path.read_bytes(), journal_path.read_bytes())
+                with (contextlib.redirect_stdout(io.StringIO()) as output,
+                      patch.object(flow, "remote_ref", side_effect=blocked),
+                      patch.object(flow, "gh") as gh):
+                    self.assertEqual(flow.main([action, "demo", "12", "--profile", str(self.profile_path),
+                                                "--worker", "writer", "--title", "demo"]), 2)
+                expected = {"error": "network"}
+                if intent is None:
+                    expected.update(evidence_scope="local-only", remote_outcome="unverified")
+                self.assertEqual(json.loads(output.getvalue()), expected)
+                self.assertEqual((state_path.read_bytes(), journal_path.read_bytes()), before)
+                gh.assert_not_called()
+
+    def test_delivery_preflight_preserves_transport_error_for_invalid_checkpoint(self):
+        run = self.run_for()
+        run.directory.mkdir(parents=True)
+        state = run.directory / "state.json"
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        for checkpoint in (None, "{}", "unreadable"):
+            with self.subTest(checkpoint=checkpoint):
+                if checkpoint is not None:
+                    state.write_text(checkpoint, encoding="utf-8")
+                with (contextlib.redirect_stdout(io.StringIO()) as output,
+                      patch.object(flow, "remote_ref", side_effect=blocked)):
+                    self.assertEqual(flow.main(["ci", "demo", "12", "--profile", str(self.profile_path)]), 2)
+                self.assertEqual(json.loads(output.getvalue()), {"error": "network"})
 
     def test_absent_push_can_be_resolved_after_confirmed_process_exit(self):
         run = self.prepare()

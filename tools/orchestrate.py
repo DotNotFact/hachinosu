@@ -30,9 +30,10 @@ PR_FIELDS = "number,url,state,headRefOid,mergeCommit,isCrossRepository,body"
 
 
 class Blocked(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, remote_unavailable=False):
         super().__init__(code)
         self.code = code
+        self.remote_unavailable = remote_unavailable
 
 
 def failure(stderr, fallback):
@@ -47,10 +48,13 @@ def failure(stderr, fallback):
     ):
         if any(fragment in message for fragment in fragments):
             return code
+    if re.search(r"\bdial tcp\b[^\r\n]*: i/o timeout\b|\bconnectex:[^\r\n]*actively refused it\b|"
+                 r"\brecv failure: connection was reset\b", message):
+        return "network"
     return fallback
 
 
-def command(argv, cwd, kind, timeout=30, allowed=(0,)):
+def command(argv, cwd, kind, timeout=30, allowed=(0,), *, remote=False):
     env = _git_env()
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
     try:
@@ -59,16 +63,17 @@ def command(argv, cwd, kind, timeout=30, allowed=(0,)):
     except FileNotFoundError as exc:
         raise Blocked(f"{kind}-missing") from exc
     except subprocess.TimeoutExpired as exc:
-        raise Blocked(f"{kind}-timeout") from exc
+        raise Blocked(f"{kind}-timeout", remote_unavailable=remote) from exc
     except OSError as exc:
         raise Blocked("filesystem-access") from exc
     if allowed is not None and result.returncode not in allowed:
-        raise Blocked(failure(result.stderr.decode("utf-8", "replace"), kind))
+        code = failure(result.stderr.decode("utf-8", "replace"), kind)
+        raise Blocked(code, remote_unavailable=remote and code in ("dns", "proxy", "network"))
     return result
 
 
-def git(root, *args, allowed=(0,)):
-    return command(["git", "--no-optional-locks", *args], root, "git-ref", allowed=allowed)
+def git(root, *args, allowed=(0,), remote=False):
+    return command(["git", "--no-optional-locks", *args], root, "git-ref", allowed=allowed, remote=remote)
 
 
 def value(result):
@@ -126,7 +131,7 @@ def remote_ref(path, repo, ref, *, missing=False):
     # Use the verified repository URL directly, including for push. A configured
     # pushurl or a remote with the wrong identity must not choose the destination.
     result = git(path, "ls-remote", "--exit-code", github_url(path, repo),
-                 ref, allowed=(0, 2) if missing else (0,))
+                 ref, allowed=(0, 2) if missing else (0,), remote=True)
     if result.returncode == 2:
         return None
     fields = value(result).split()
@@ -136,7 +141,7 @@ def remote_ref(path, repo, ref, *, missing=False):
 
 
 def gh(path, *args, timeout=30):
-    return value(command(["gh", *args], path, "github", timeout))
+    return value(command(["gh", *args], path, "github", timeout, remote=True))
 
 
 def diagnostics(entry, online):
@@ -201,14 +206,19 @@ def project_plan(profile, name, issue, online=False):
     for key in ("canonical", "active"):
         origin(plan[key]["path"], repo)
     if online:
-        path = plan["active"]["path"]
-        plan["upstream"] = remote_ref(path, repo, "refs/heads/main")
-        plan["account"] = gh(path, "api", "user", "--hostname", "github.com", "--jq", ".login")
-        plan["issue_state"] = gh(path, "issue", "view", str(issue), "-R", f"github.com/{repo}",
-                                 "--json", "state", "--jq", ".state")
-        for key in ("canonical", "active"):
-            plan[key]["same_commit_as_main"] = plan[key]["head"] == plan["upstream"]
+        check_upstream(plan)
     return plan
+
+
+def check_upstream(plan):
+    path = plan["active"]["path"]
+    repo = plan["repo"]
+    plan["upstream"] = remote_ref(path, repo, "refs/heads/main")
+    plan["account"] = gh(path, "api", "user", "--hostname", "github.com", "--jq", ".login")
+    plan["issue_state"] = gh(path, "issue", "view", str(plan["issue"]), "-R", f"github.com/{repo}",
+                             "--json", "state", "--jq", ".state")
+    for key in ("canonical", "active"):
+        plan[key]["same_commit_as_main"] = plan[key]["head"] == plan["upstream"]
 
 
 @contextmanager
@@ -267,6 +277,7 @@ class Run:
         self.ref = f"refs/heads/{self.branch}"
         self.worker = worker
         self.state = {}
+        self.remote_write_started = False
 
     def load(self, *, write=False):
         checked_path(self.directory)
@@ -274,7 +285,7 @@ class Run:
             checked_path(self.directory / name)
         if not write and not (self.directory / "state.json").exists():
             return {}
-        self.checkpoint = Checkpoint(self.directory)
+        self.checkpoint = Checkpoint(self.directory, create=write)
         self.state = self.checkpoint.load()["data"]
         if self.state and any(self.state[key] != expected for key, expected in {
             "repo": self.repo, "source": str(self.source), "issue": self.issue,
@@ -282,6 +293,10 @@ class Run:
         }.items()):
             raise Blocked("run-identity-changed")
         return self.state
+
+    def remote_effect_possible(self):
+        return (self.remote_write_started or self.state.get("push_intent") is not None
+                or self.state.get("pr_intent") is not None)
 
     def record(self, event, **fields):
         self.state = dict(self.state, event=event, **fields)
@@ -508,6 +523,7 @@ class Run:
             if remote != expected:
                 raise Blocked("remote-branch-conflict")
             self.record("push-intent", push_intent=head, push_expected=expected)
+            self.remote_write_started = True
             git(self.path, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
                 f"--force-with-lease={self.ref}:{expected or ''}", github_url(self.path, self.repo),
                 f"{head}:{self.ref}")
@@ -557,6 +573,7 @@ class Run:
         self.record("pr-intent", pr_intent=head)
         body = (f"Refs #{self.issue}\n\nVerified commit: {head}\n\n"
                 f"<!-- hachi-orchestrate: {self.repo.lower()}#{self.issue} -->")
+        self.remote_write_started = True
         gh(self.path, "pr", "create", "-R", self.github_repo, "--base", "main", "--head", self.branch,
            "--title", title, "--body", body)
         pr = self.pr()
@@ -633,8 +650,29 @@ def ci_passed(ci):
         ci["main_run"] or {}).get("conclusion") == "success"
 
 
+def preflight_evidence_is_local(plan, entry, store_override):
+    try:
+        store = checked_path(entry["store"])
+        if store_override and checked_path(store_override) != store:
+            return False
+        run = Run(plan, store, worker=None)
+        try:
+            run.directory.stat()
+        except FileNotFoundError:
+            return True
+        # A run directory with missing or invalid state cannot rule out a prior write.
+        state = run.load()
+        return type(state.get("ready")) is bool and not run.remote_effect_possible()
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        return False
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="If publish or ci cannot reach the remote before any new write and local state rules out "
+               "an unresolved prior write, the error labels evidence local-only and the remote outcome unverified.",
+    )
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--store", type=Path)
     parser.add_argument("--worker")
@@ -667,6 +705,9 @@ def main(argv=None):
         parser.error("invalid project, issue or timeout")
     if test_command and action != "test":
         parser.error("unexpected command arguments")
+    delivery = action in ("publish", "ci")
+    plan = None
+    run = None
     try:
         if args.prompt_file and action != "dispatch":
             raise Blocked("unexpected-prompt-file")
@@ -688,7 +729,9 @@ def main(argv=None):
         if action != "plan" and entry.get("mode") == "read-only":
             raise Blocked("project-read-only")
         plan = project_plan(profile, args.project, args.issue,
-                            args.online or action in ("prepare", "publish", "ci"))
+                            not delivery and (args.online or action == "prepare"))
+        if delivery:
+            check_upstream(plan)
         if action == "plan":
             result = plan
         elif not entry.get("store"):
@@ -751,7 +794,13 @@ def main(argv=None):
             return 1
         return 0
     except Blocked as exc:
-        print(json.dumps({"error": exc.code}))
+        report = {"error": exc.code}
+        if delivery and exc.remote_unavailable:
+            local_only = (not run.remote_effect_possible() if run else
+                          plan is not None and preflight_evidence_is_local(plan, entry, args.store))
+            if local_only:
+                report.update(evidence_scope="local-only", remote_outcome="unverified")
+        print(json.dumps(report))
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
         print(json.dumps({"error": "invalid-profile-state-or-response"}))
     return 2

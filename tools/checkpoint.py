@@ -103,9 +103,10 @@ class Lock:
 
 
 class Checkpoint:
-    def __init__(self, directory, durability=None):
+    def __init__(self, directory, durability=None, *, create=True):
         self.dir = Path(directory)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.dir.mkdir(parents=True, exist_ok=True)
         self.durability = validate_durability(
             DEFAULT_DURABILITY if durability is None else durability)
         self._queue = []
