@@ -30,9 +30,10 @@ PR_FIELDS = "number,url,state,headRefOid,mergeCommit,isCrossRepository,body"
 
 
 class Blocked(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, remote_unavailable=False):
         super().__init__(code)
         self.code = code
+        self.remote_unavailable = remote_unavailable
 
 
 def failure(stderr, fallback):
@@ -50,7 +51,7 @@ def failure(stderr, fallback):
     return fallback
 
 
-def command(argv, cwd, kind, timeout=30, allowed=(0,)):
+def command(argv, cwd, kind, timeout=30, allowed=(0,), *, remote=False):
     env = _git_env()
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
     try:
@@ -59,16 +60,17 @@ def command(argv, cwd, kind, timeout=30, allowed=(0,)):
     except FileNotFoundError as exc:
         raise Blocked(f"{kind}-missing") from exc
     except subprocess.TimeoutExpired as exc:
-        raise Blocked(f"{kind}-timeout") from exc
+        raise Blocked(f"{kind}-timeout", remote_unavailable=remote) from exc
     except OSError as exc:
         raise Blocked("filesystem-access") from exc
     if allowed is not None and result.returncode not in allowed:
-        raise Blocked(failure(result.stderr.decode("utf-8", "replace"), kind))
+        code = failure(result.stderr.decode("utf-8", "replace"), kind)
+        raise Blocked(code, remote_unavailable=remote and code in ("dns", "proxy", "network"))
     return result
 
 
-def git(root, *args, allowed=(0,)):
-    return command(["git", "--no-optional-locks", *args], root, "git-ref", allowed=allowed)
+def git(root, *args, allowed=(0,), remote=False):
+    return command(["git", "--no-optional-locks", *args], root, "git-ref", allowed=allowed, remote=remote)
 
 
 def value(result):
@@ -126,7 +128,7 @@ def remote_ref(path, repo, ref, *, missing=False):
     # Use the verified repository URL directly, including for push. A configured
     # pushurl or a remote with the wrong identity must not choose the destination.
     result = git(path, "ls-remote", "--exit-code", github_url(path, repo),
-                 ref, allowed=(0, 2) if missing else (0,))
+                 ref, allowed=(0, 2) if missing else (0,), remote=True)
     if result.returncode == 2:
         return None
     fields = value(result).split()
@@ -136,7 +138,7 @@ def remote_ref(path, repo, ref, *, missing=False):
 
 
 def gh(path, *args, timeout=30):
-    return value(command(["gh", *args], path, "github", timeout))
+    return value(command(["gh", *args], path, "github", timeout, remote=True))
 
 
 def diagnostics(entry, online):
@@ -267,6 +269,7 @@ class Run:
         self.ref = f"refs/heads/{self.branch}"
         self.worker = worker
         self.state = {}
+        self.remote_write_started = False
 
     def load(self, *, write=False):
         checked_path(self.directory)
@@ -508,6 +511,7 @@ class Run:
             if remote != expected:
                 raise Blocked("remote-branch-conflict")
             self.record("push-intent", push_intent=head, push_expected=expected)
+            self.remote_write_started = True
             git(self.path, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
                 f"--force-with-lease={self.ref}:{expected or ''}", github_url(self.path, self.repo),
                 f"{head}:{self.ref}")
@@ -557,6 +561,7 @@ class Run:
         self.record("pr-intent", pr_intent=head)
         body = (f"Refs #{self.issue}\n\nVerified commit: {head}\n\n"
                 f"<!-- hachi-orchestrate: {self.repo.lower()}#{self.issue} -->")
+        self.remote_write_started = True
         gh(self.path, "pr", "create", "-R", self.github_repo, "--base", "main", "--head", self.branch,
            "--title", title, "--body", body)
         pr = self.pr()
@@ -634,7 +639,11 @@ def ci_passed(ci):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="If publish or ci cannot reach the remote before remote writes, the error labels "
+               "the attempt's evidence local-only and the remote outcome unverified.",
+    )
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--store", type=Path)
     parser.add_argument("--worker")
@@ -667,6 +676,7 @@ def main(argv=None):
         parser.error("invalid project, issue or timeout")
     if test_command and action != "test":
         parser.error("unexpected command arguments")
+    run = None
     try:
         if args.prompt_file and action != "dispatch":
             raise Blocked("unexpected-prompt-file")
@@ -751,7 +761,12 @@ def main(argv=None):
             return 1
         return 0
     except Blocked as exc:
-        print(json.dumps({"error": exc.code}))
+        report = {"error": exc.code}
+        if action in ("publish", "ci") and exc.remote_unavailable and (
+                run is None or not (run.remote_write_started or run.state.get("push_intent")
+                                    or run.state.get("pr_intent"))):
+            report.update(evidence_scope="local-only", remote_outcome="unverified")
+        print(json.dumps(report))
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
         print(json.dumps({"error": "invalid-profile-state-or-response"}))
     return 2

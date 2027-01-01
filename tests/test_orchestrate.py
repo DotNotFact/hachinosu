@@ -2,6 +2,8 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -92,6 +94,40 @@ class OrchestrationTests(unittest.TestCase):
         self.git("remote", "remove", "origin")
         with self.assertRaisesRegex(flow.Blocked, "^origin-missing$"):
             flow.project_plan(self.profile, "demo", 12)
+
+    def test_delivery_unreachable_remote_reports_local_only(self):
+        # A bound socket with no listener refuses Git's connection to the proxy.
+        with socket.socket() as proxy:
+            proxy.bind(("127.0.0.1", 0))
+            env = dict(flow._git_env(), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.proxy",
+                       GIT_CONFIG_VALUE_0=f"http://127.0.0.1:{proxy.getsockname()[1]}",
+                       NO_PROXY="", no_proxy="")
+            code = None
+            for action, options in (("plan", ["--online"]), ("publish", ["--title", "demo"]),
+                                    ("ci", [])):
+                with self.subTest(action=action):
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(TOOLS / "orchestrate.py"), action, "demo", "12",
+                         "--profile", str(self.profile_path), "--worker", "writer", *options],
+                        env=env, cwd=self.root, capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr.decode())
+                    report = json.loads(result.stdout)
+                    if action == "plan":
+                        code = report["error"]
+                        self.assertIn(code, ("network", "proxy"))
+                        self.assertEqual(report, {"error": code})
+                    else:
+                        self.assertEqual(report, {
+                            "error": code, "evidence_scope": "local-only", "remote_outcome": "unverified",
+                        })
+                    self.assertFalse(self.store.exists())
+
+        self.git("remote", "remove", "origin")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(flow.main(["ci", "demo", "12", "--profile", str(self.profile_path)]), 2)
+        self.assertEqual(json.loads(output.getvalue()), {"error": "origin-missing"})
 
     def test_writer_and_scope_refuse_second_assignment(self):
         first = self.prepare()
@@ -346,6 +382,32 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIsNone(run.state["push_intent"])
             self.assertEqual(run.state["pushed_head"], head)
             self.assertTrue(run.release()["released"])
+
+    def test_delivery_transport_failure_after_push_keeps_reconciliation(self):
+        run = self.prepare()
+        with flow.writer(run.project):
+            head = self.change(run, "feature")
+            run.test([sys.executable, "-B", "-c", "print('pass')"], 10)
+            run.review("other", head, "independent report", "pass")
+
+        git = flow.git
+
+        def fake_push(path, *args, **kwargs):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return git(path, *args, **kwargs)
+
+        args = ["publish", "demo", "12", "--profile", str(self.profile_path),
+                "--worker", "writer", "--title", "demo"]
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              patch.object(flow, "remote_ref", side_effect=[self.sha, None, blocked]),
+              patch.object(flow, "gh", side_effect=["operator", "OPEN", "[]"]) as gh,
+              patch.object(flow, "git", side_effect=fake_push)):
+            self.assertEqual(flow.main(args), 2)
+        self.assertEqual(json.loads(output.getvalue()), {"error": "network"})
+        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(run.load()["push_intent"], head)
 
     def test_absent_push_can_be_resolved_after_confirmed_process_exit(self):
         run = self.prepare()
