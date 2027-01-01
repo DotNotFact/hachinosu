@@ -1,9 +1,14 @@
 import contextlib
 import io
 import json
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +31,76 @@ BASALT = {"data": [
 
 
 class ModelRegistryTests(unittest.TestCase):
+    def test_fetch_json_retries_429_with_delay_or_http_date(self):
+        now = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        future = format_datetime(now + timedelta(seconds=10), usegmt=True)
+        for header in ("3", future, "invalid"):
+            with self.subTest(header=header):
+                discarded = io.BytesIO(b"rate limited")
+                limited = urllib.error.HTTPError(model_registry.MODELS_DEV_URL, 429, "limited",
+                                                 {"Retry-After": header}, discarded)
+                reply = io.BytesIO(json.dumps(MODELS_DEV).encode())
+                with mock.patch.object(model_registry.urllib.request, "urlopen",
+                                       side_effect=[limited, reply]) as open_url, \
+                        mock.patch.object(model_registry.provider_retry, "datetime") as clock, \
+                        mock.patch("time.sleep") as sleep:
+                    clock.now.return_value = now
+                    self.assertEqual(model_registry.fetch_json(model_registry.MODELS_DEV_URL), MODELS_DEV)
+                self.assertEqual(open_url.call_count, 2)
+                self.assertEqual(open_url.call_args.args[0].get_method(), "GET")
+                self.assertTrue(discarded.closed)
+                self.assertTrue(reply.closed)
+                sleep.assert_called_once_with({"3": 3, future: 10, "invalid": 2}[header])
+
+    def test_fetch_json_bounds_attempts_for_transient_network_failures(self):
+        errors = [urllib.error.URLError(TimeoutError("read timeout")),
+                  urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "try again")),
+                  ConnectionResetError("connection reset"),
+                  urllib.error.URLError(ConnectionRefusedError("connection refused"))]
+        with mock.patch.object(model_registry.urllib.request, "urlopen", side_effect=errors) as open_url, \
+                mock.patch("time.sleep") as sleep:
+            with self.assertRaises(urllib.error.URLError) as caught:
+                model_registry.fetch_json(model_registry.MODELS_DEV_URL, timeout=100)
+        self.assertIs(caught.exception, errors[-1])
+        self.assertEqual(open_url.call_count, 4)
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(8), mock.call(30)])
+
+    def test_fetch_json_passes_only_remaining_timeout_after_wait(self):
+        busy = urllib.error.HTTPError("", 503, "busy", {"Retry-After": "2"}, None)
+        reply = io.BytesIO(b"{}")
+        with mock.patch.object(model_registry.urllib.request, "urlopen", side_effect=[busy, reply]) as open_url, \
+                mock.patch("time.monotonic", side_effect=[100, 103, 105]), \
+                mock.patch("time.sleep") as sleep:
+            self.assertEqual(model_registry.fetch_json(model_registry.MODELS_DEV_URL, timeout=10), {})
+        self.assertEqual([call.kwargs["timeout"] for call in open_url.call_args_list], [10, 5])
+        sleep.assert_called_once_with(2)
+
+    def test_fetch_json_does_not_retry_permanent_errors_or_over_budget_delay(self):
+        for error, timeout in (
+            (urllib.error.HTTPError("", 401, "auth required", {}, None), 30),
+            (urllib.error.HTTPError("", 429, "limited", {"Retry-After": "9" * 5000}, None), 30),
+            (urllib.error.HTTPError("", 429, "limited", {"Retry-After": "5"}, None), 4),
+            (urllib.error.URLError(ssl.SSLError("TLS failed")), 30),
+            (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "unknown host")), 30),
+        ):
+            with self.subTest(error=type(error).__name__, timeout=timeout):
+                with mock.patch.object(model_registry.urllib.request, "urlopen", side_effect=error) as open_url, \
+                        mock.patch("time.sleep") as sleep:
+                    with self.assertRaises(urllib.error.URLError) as caught:
+                        model_registry.fetch_json(model_registry.MODELS_DEV_URL, timeout=timeout)
+                self.assertIs(caught.exception, error)
+                open_url.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_fetch_json_does_not_retry_invalid_json(self):
+        with mock.patch.object(model_registry.urllib.request, "urlopen",
+                               return_value=io.BytesIO(b"not JSON")) as open_url, \
+                mock.patch("time.sleep") as sleep:
+            with self.assertRaises(json.JSONDecodeError):
+                model_registry.fetch_json(model_registry.MODELS_DEV_URL)
+        open_url.assert_called_once()
+        sleep.assert_not_called()
+
     def test_free_filter_requires_all_zero_pricing(self):
         rows = OPENROUTER["data"]
         self.assertTrue(model_registry.is_free_openrouter(rows[0]))

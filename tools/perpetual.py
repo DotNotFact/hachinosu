@@ -34,7 +34,7 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,6 +45,7 @@ if _TOOLS not in sys.path:
 import loop_config
 import loop_control
 import model_registry
+import provider_retry
 import transcript_queue
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -497,13 +498,12 @@ def _round_tokens(row):
 
 def lane_reviewer(round_no, model, timeout=REVIEW_TIMEOUT):
     files = sorted((ROOT / "wiki").glob("*.md"))
-    extra = {"model": model, "tool_calls": 1, **_review_usage(None)}
+    extra = {"model": model, "tool_calls": 0, **_review_usage(None)}
     if not files:
         return [{"severity": "КРИТ", "claim": "reviewer: каталог wiki пуст",
                  "evidence": "wiki/*.md"}], "fail", extra
     target = files[round_no % len(files)]
     extra["file"] = target.name
-    conn = None
     try:
         # Качество важнее скорости: максимальный reasoning, бюджет отделен от
         # ответа (reasoning_budget_tokens < max_tokens — иначе ответ обрежется).
@@ -513,16 +513,31 @@ def lane_reviewer(round_no, model, timeout=REVIEW_TIMEOUT):
                   "Не хвали. Ответь ТОЛЬКО JSON, без прозы: "
                   '{"verdict":"needs-proof|ok-with-proof|broken","findings":[{"severity":"КРИТ|СУЩ|МЕЛ","claim":"...","evidence":"что не доказано"}]}'
                   "\n---\n" + excerpt)
-        conn = http.client.HTTPConnection("127.0.0.1", 8090, timeout=timeout)
         body = {"model": model, "temperature": 0.15, "max_tokens": 4096,
                 "reasoning_effort": "max", "reasoning_budget_tokens": 2048,
                 "messages": [{"role": "user", "content": prompt}]}
-        conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
-                     {"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            raise ValueError(f"Basalt HTTP {resp.status}")
-        result = json.loads(resp.read(262144))
+        payload = json.dumps(body).encode()
+
+        def request(attempt_timeout):
+            extra["tool_calls"] += 1
+            with closing(http.client.HTTPConnection("127.0.0.1", 8090, timeout=attempt_timeout)) as conn:
+                try:
+                    # Here a failed connection guarantees the POST was never sent.
+                    conn.connect()
+                except OSError as error:
+                    if not provider_retry.is_transient_connection_error(error):
+                        raise
+                    raise provider_retry.RetryableProviderError(error) from error
+                conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+                with closing(conn.getresponse()) as response:
+                    if response.status == 200:
+                        return response.read(262144)
+                    error = ValueError(f"Basalt HTTP {response.status}")
+                    if response.status == 429:
+                        raise provider_retry.RetryableProviderError(error, response.getheader("Retry-After"))
+                    raise error
+
+        result = json.loads(provider_retry.call_with_retry(request, timeout))
         if not isinstance(result, dict):
             raise ValueError("invalid response object")
         extra.update(_review_usage(result.get("usage")))
@@ -544,9 +559,6 @@ def lane_reviewer(round_no, model, timeout=REVIEW_TIMEOUT):
             why = str(err)[:160] or reason
         return [{"severity": "КРИТ", "claim": f"reviewer: модель не дала валидный вердикт ({reason})",
                  "evidence": f"{why}; нет JSON по схеме; работа не засчитана"}], "fail", extra
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def finding_key(lane, finding):

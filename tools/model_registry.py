@@ -8,12 +8,19 @@ Sources (read-only GET, no API keys):
 Writes state/models/registry.json. No paid API calls are made.
 """
 import argparse
+import http.client
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+if __package__:
+    from . import provider_retry
+else:
+    import provider_retry
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = Path("state/models/registry.json")
@@ -33,10 +40,27 @@ def fetch_json(url, timeout=30):
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
     })
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read(MAX_RESPONSE)
-        if len(raw) >= MAX_RESPONSE:
-            raise ValueError("response too large")
+
+    def fetch(attempt_timeout):
+        try:
+            with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
+                return response.read(MAX_RESPONSE)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (429, 502, 503, 504):
+                raise
+            header = error.headers.get("Retry-After") if error.headers is not None else None
+            raise provider_retry.RetryableProviderError(error, header) from error
+        except (OSError, http.client.IncompleteRead) as error:
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not (isinstance(cause, http.client.IncompleteRead) or
+                    provider_retry.is_transient_connection_error(cause)):
+                raise
+            raise provider_retry.RetryableProviderError(error) from error
+
+    raw = provider_retry.call_with_retry(fetch, timeout)
+    if len(raw) >= MAX_RESPONSE:
+        raise ValueError("response too large")
     return json.loads(raw.decode("utf-8-sig"))
 
 
@@ -106,7 +130,7 @@ def _source(url, parser, fetcher):
     try:
         parsed = parser(fetcher(url))
         return {"status": "ok", "url": url, "error": "", "data": parsed}
-    except (OSError, TypeError, ValueError) as exc:
+    except (OSError, TypeError, ValueError, http.client.HTTPException) as exc:
         return {"status": "unavailable", "url": url, "error": type(exc).__name__, "data": None}
 
 
