@@ -21,3 +21,10 @@ jobs:
       - run: python -B -m unittest discover -s tests -p test_manifest_check.py -v
       - run: python -B -m unittest discover -s tests -p test_orchestrate.py -v
       - run: python -B -m unittest discover -s tests -p test_codex_worker.py -v
+      - run: python -B -X utf8 -m unittest discover -s tests -p test_model_registry.py -v
+      - run: >-
+          python -B -X utf8 -m unittest -v
+          test_perpetual.ReviewFixesTests.test_reviewer_retries_pre_send_failure_and_429_with_fresh_connection
+          test_perpetual.ReviewFixesTests.test_reviewer_does_not_retry_possible_execution_or_nontransient_status
+        env:
+          PYTHONPATH: tests

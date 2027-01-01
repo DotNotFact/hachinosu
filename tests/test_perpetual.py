@@ -954,6 +954,9 @@ class ReviewFixesTests(unittest.TestCase):
             def __init__(self, host, port, timeout=None):
                 timeouts.append(timeout)
 
+            def connect(self):
+                pass
+
             def request(self, method, url, body=None, headers=None):
                 raise TimeoutError("timed out")
 
@@ -979,6 +982,67 @@ class ReviewFixesTests(unittest.TestCase):
         self.assertIs(extra["usage_known"], False)
         self.assertIsNone(extra["tokens_in"])
         self.assertIsNone(extra["tokens_out"])
+
+    def _reviewer_calls(self, connections, sleep):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "wiki").mkdir()
+            (root / "wiki" / "a.md").write_text("proof", encoding="utf-8")
+            with mock.patch.object(perpetual, "ROOT", root), \
+                    mock.patch.object(perpetual.http.client, "HTTPConnection", side_effect=connections) as open_conn, \
+                    mock.patch("time.sleep", side_effect=sleep) as sleeper:
+                findings, gate, extra = perpetual.lane_reviewer(0, "local")
+        return findings, gate, extra, open_conn, sleeper
+
+    def test_reviewer_retries_pre_send_failure_and_429_with_fresh_connection(self):
+        refused, limited, ok = (mock.Mock(), mock.Mock(), mock.Mock())
+        refused.connect.side_effect = ConnectionRefusedError("not listening")
+        limited.getresponse.return_value.status = 429
+        limited.getresponse.return_value.getheader.return_value = "5"
+        ok.getresponse.return_value.status = 200
+        finding = {"severity": "МЕЛ", "claim": "line", "evidence": "path:1"}
+        ok.getresponse.return_value.read.return_value = json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"verdict": "ok-with-proof", "findings": [finding]})}}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 3},
+        }).encode()
+
+        def verify_closed(delay):
+            (refused if delay == 2 else limited).close.assert_called_once()
+
+        findings, gate, extra, open_conn, sleeper = self._reviewer_calls(
+            [refused, limited, ok], verify_closed)
+        self.assertEqual(findings, [finding])
+        self.assertEqual(gate, "ok")
+        self.assertEqual((extra["tool_calls"], extra["tokens_in"], extra["tokens_out"]), (3, 9, 3))
+        self.assertEqual(open_conn.call_count, 3)
+        self.assertEqual(sleeper.call_args_list, [mock.call(2), mock.call(5)])
+        refused.request.assert_not_called()
+        limited.getresponse.return_value.read.assert_not_called()
+        limited.getresponse.return_value.close.assert_called_once()
+        self.assertEqual(limited.request.call_args, ok.request.call_args)
+        self.assertEqual(ok.request.call_args.args[:2], ("POST", "/v1/chat/completions"))
+        ok.close.assert_called_once()
+
+    def test_reviewer_does_not_retry_possible_execution_or_nontransient_status(self):
+        for stage in ("request", "getresponse", "read", "503", "401", "429", "json"):
+            with self.subTest(stage=stage):
+                conn = mock.Mock()
+                response = conn.getresponse.return_value
+                response.status = int(stage) if stage.isdecimal() else 200
+                response.getheader.return_value = "60"
+                response.read.return_value = b"not JSON"
+                if stage in ("request", "getresponse"):
+                    getattr(conn, stage).side_effect = ConnectionResetError("connection reset")
+                elif stage == "read":
+                    response.read.side_effect = TimeoutError("timed out")
+                _, gate, extra, open_conn, sleeper = self._reviewer_calls([conn], None)
+                self.assertEqual(gate, "fail")
+                self.assertEqual(extra["tool_calls"], 1)
+                self.assertFalse(extra["usage_known"])
+                open_conn.assert_called_once()
+                conn.close.assert_called_once()
+                sleeper.assert_not_called()
 
     def test_run_one_forwards_review_timeout(self):
         seen = Path(tempfile.mkdtemp()) / "findings-seen.json"
