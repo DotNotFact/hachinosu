@@ -48,6 +48,9 @@ def failure(stderr, fallback):
     ):
         if any(fragment in message for fragment in fragments):
             return code
+    if re.search(r"\bdial tcp\b[^\r\n]*: i/o timeout\b|\bconnectex:[^\r\n]*actively refused it\b|"
+                 r"\brecv failure: connection was reset\b", message):
+        return "network"
     return fallback
 
 
@@ -203,14 +206,19 @@ def project_plan(profile, name, issue, online=False):
     for key in ("canonical", "active"):
         origin(plan[key]["path"], repo)
     if online:
-        path = plan["active"]["path"]
-        plan["upstream"] = remote_ref(path, repo, "refs/heads/main")
-        plan["account"] = gh(path, "api", "user", "--hostname", "github.com", "--jq", ".login")
-        plan["issue_state"] = gh(path, "issue", "view", str(issue), "-R", f"github.com/{repo}",
-                                 "--json", "state", "--jq", ".state")
-        for key in ("canonical", "active"):
-            plan[key]["same_commit_as_main"] = plan[key]["head"] == plan["upstream"]
+        check_upstream(plan)
     return plan
+
+
+def check_upstream(plan):
+    path = plan["active"]["path"]
+    repo = plan["repo"]
+    plan["upstream"] = remote_ref(path, repo, "refs/heads/main")
+    plan["account"] = gh(path, "api", "user", "--hostname", "github.com", "--jq", ".login")
+    plan["issue_state"] = gh(path, "issue", "view", str(plan["issue"]), "-R", f"github.com/{repo}",
+                             "--json", "state", "--jq", ".state")
+    for key in ("canonical", "active"):
+        plan[key]["same_commit_as_main"] = plan[key]["head"] == plan["upstream"]
 
 
 @contextmanager
@@ -277,7 +285,7 @@ class Run:
             checked_path(self.directory / name)
         if not write and not (self.directory / "state.json").exists():
             return {}
-        self.checkpoint = Checkpoint(self.directory)
+        self.checkpoint = Checkpoint(self.directory, create=write)
         self.state = self.checkpoint.load()["data"]
         if self.state and any(self.state[key] != expected for key, expected in {
             "repo": self.repo, "source": str(self.source), "issue": self.issue,
@@ -285,6 +293,10 @@ class Run:
         }.items()):
             raise Blocked("run-identity-changed")
         return self.state
+
+    def remote_effect_possible(self):
+        return (self.remote_write_started or self.state.get("push_intent") is not None
+                or self.state.get("pr_intent") is not None)
 
     def record(self, event, **fields):
         self.state = dict(self.state, event=event, **fields)
@@ -638,11 +650,28 @@ def ci_passed(ci):
         ci["main_run"] or {}).get("conclusion") == "success"
 
 
+def preflight_evidence_is_local(plan, entry, store_override):
+    try:
+        store = checked_path(entry["store"])
+        if store_override and checked_path(store_override) != store:
+            return False
+        run = Run(plan, store, worker=None)
+        try:
+            run.directory.stat()
+        except FileNotFoundError:
+            return True
+        # A run directory with missing or invalid state cannot rule out a prior write.
+        state = run.load()
+        return type(state.get("ready")) is bool and not run.remote_effect_possible()
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
-        epilog="If publish or ci cannot reach the remote before remote writes, the error labels "
-               "the attempt's evidence local-only and the remote outcome unverified.",
+        epilog="If publish or ci cannot reach the remote before any new write and local state rules out "
+               "an unresolved prior write, the error labels evidence local-only and the remote outcome unverified.",
     )
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--store", type=Path)
@@ -676,6 +705,8 @@ def main(argv=None):
         parser.error("invalid project, issue or timeout")
     if test_command and action != "test":
         parser.error("unexpected command arguments")
+    delivery = action in ("publish", "ci")
+    plan = None
     run = None
     try:
         if args.prompt_file and action != "dispatch":
@@ -698,7 +729,9 @@ def main(argv=None):
         if action != "plan" and entry.get("mode") == "read-only":
             raise Blocked("project-read-only")
         plan = project_plan(profile, args.project, args.issue,
-                            args.online or action in ("prepare", "publish", "ci"))
+                            not delivery and (args.online or action == "prepare"))
+        if delivery:
+            check_upstream(plan)
         if action == "plan":
             result = plan
         elif not entry.get("store"):
@@ -762,10 +795,11 @@ def main(argv=None):
         return 0
     except Blocked as exc:
         report = {"error": exc.code}
-        if action in ("publish", "ci") and exc.remote_unavailable and (
-                run is None or not (run.remote_write_started or run.state.get("push_intent")
-                                    or run.state.get("pr_intent"))):
-            report.update(evidence_scope="local-only", remote_outcome="unverified")
+        if delivery and exc.remote_unavailable:
+            local_only = (not run.remote_effect_possible() if run else
+                          plan is not None and preflight_evidence_is_local(plan, entry, args.store))
+            if local_only:
+                report.update(evidence_scope="local-only", remote_outcome="unverified")
         print(json.dumps(report))
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
         print(json.dumps({"error": "invalid-profile-state-or-response"}))

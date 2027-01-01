@@ -86,6 +86,12 @@ class OrchestrationTests(unittest.TestCase):
             ("fatal: Could not resolve host: example.invalid", "dns"),
             ("HTTP 401: private-value", "account"),
             ("fatal: failed to connect", "network"),
+            ("Get https://api.github.com: dial tcp 127.0.0.1:443: i/o timeout", "network"),
+            ("dial tcp 127.0.0.1:443: connectex: No connection could be made because the "
+             "target machine actively refused it.", "network"),
+            ("fatal: unable to access URL: Recv failure: Connection was reset", "network"),
+            ("HTTP 403: dial tcp 127.0.0.1:443: i/o timeout", "account"),
+            ("Permission denied: Recv failure: Connection was reset", "filesystem-access"),
         ]:
             with self.subTest(kind=kind), patch("subprocess.run", return_value=
                     subprocess.CompletedProcess([], 1, b"", error.encode())):
@@ -408,6 +414,45 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), {"error": "network"})
         self.assertEqual(gh.call_count, 3)
         self.assertEqual(run.load()["push_intent"], head)
+
+    def test_delivery_preflight_checks_existing_checkpoint_for_unresolved_effects(self):
+        run = self.prepare()
+        state_path = run.directory / "state.json"
+        journal_path = run.directory / "journal.jsonl"
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        for action, intent in (("publish", None), ("publish", "push_intent"), ("ci", "pr_intent")):
+            with self.subTest(action=action, intent=intent):
+                if intent:
+                    with flow.writer(run.project):
+                        intents = dict(push_intent=None, pr_intent=None)
+                        intents[intent] = self.sha
+                        run.record("pending", **intents)
+                before = (state_path.read_bytes(), journal_path.read_bytes())
+                with (contextlib.redirect_stdout(io.StringIO()) as output,
+                      patch.object(flow, "remote_ref", side_effect=blocked),
+                      patch.object(flow, "gh") as gh):
+                    self.assertEqual(flow.main([action, "demo", "12", "--profile", str(self.profile_path),
+                                                "--worker", "writer", "--title", "demo"]), 2)
+                expected = {"error": "network"}
+                if intent is None:
+                    expected.update(evidence_scope="local-only", remote_outcome="unverified")
+                self.assertEqual(json.loads(output.getvalue()), expected)
+                self.assertEqual((state_path.read_bytes(), journal_path.read_bytes()), before)
+                gh.assert_not_called()
+
+    def test_delivery_preflight_preserves_transport_error_for_invalid_checkpoint(self):
+        run = self.run_for()
+        run.directory.mkdir(parents=True)
+        state = run.directory / "state.json"
+        blocked = flow.Blocked("network", remote_unavailable=True)
+        for checkpoint in (None, "{}", "unreadable"):
+            with self.subTest(checkpoint=checkpoint):
+                if checkpoint is not None:
+                    state.write_text(checkpoint, encoding="utf-8")
+                with (contextlib.redirect_stdout(io.StringIO()) as output,
+                      patch.object(flow, "remote_ref", side_effect=blocked)):
+                    self.assertEqual(flow.main(["ci", "demo", "12", "--profile", str(self.profile_path)]), 2)
+                self.assertEqual(json.loads(output.getvalue()), {"error": "network"})
 
     def test_absent_push_can_be_resolved_after_confirmed_process_exit(self):
         run = self.prepare()
