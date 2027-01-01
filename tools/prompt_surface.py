@@ -143,9 +143,15 @@ def _lane_reviewer_prompt(root):
             def read(self, limit=None):
                 return response
 
+            def close(self):
+                return None
+
         class FakeConnection:
             def __init__(self, host, port, timeout=None):
                 self.host, self.port, self.timeout = host, port, timeout
+
+            def connect(self):
+                return None
 
             def request(self, method, url, body=None, headers=None):
                 captured["body"] = body
