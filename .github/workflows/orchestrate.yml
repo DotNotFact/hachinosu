@@ -29,3 +29,23 @@ jobs:
           test_perpetual.ReviewFixesTests.test_reviewer_does_not_retry_possible_execution_or_nontransient_status
         env:
           PYTHONPATH: tests
+
+  network-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Exercise doctor in an isolated network namespace
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          runner_namespace=$(readlink /proc/self/ns/net)
+          sudo -n unshare --net -- sh -eu -c '
+            ip link set lo up
+            exec runuser -u "$1" -- "$2" -I -B "$3" --runner-namespace "$4"
+          ' sh "$(id -un)" "$(command -v python)" "$PWD/tests/orchestrate_network_smoke.py" "$runner_namespace"
